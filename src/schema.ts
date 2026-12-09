@@ -1,0 +1,272 @@
+import { integer, primaryKey, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
+
+// بيانات كل حساب مربوطة بحسابه: account_id هو معرّف الحساب صاحب الصف،
+// والقيمة 0 تعني نطاق الضيف (بيانات من غير حساب) — معرّفات الحسابات تبدأ من 1.
+// محتوى الإدارة وحده عام ويُحفظ دائمًا في نطاق الضيف (account_id = 0).
+export const GUEST_ACCOUNT_ID = 0;
+
+export const favorites = sqliteTable(
+  "favorites",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    itemKey: text("item_key").notNull(),
+    itemType: text("item_type").notNull(),
+    title: text("title").notNull(),
+    body: text("body").notNull(),
+    meta: text("meta").notNull().default(""),
+    accountId: integer("account_id").notNull().default(GUEST_ACCOUNT_ID),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (table) => [
+    // نفس العنصر ممكن يكون مفضّلًا عند أكثر من حساب، لكن مرة واحدة لكل حساب
+    uniqueIndex("favorites_account_item_unique").on(table.accountId, table.itemKey),
+  ],
+);
+
+// حسابات المستخدمين: البريد فريد، وكلمة المرور لا تُحفظ نصًّا صريحًا أبدًا —
+// تُحفظ بصمة PBKDF2 مع ملح عشوائي لكل حساب (password_hash بصيغة pbkdf2$iterations$salt$hash).
+// الصورة الشخصية تُحفظ كبايتات في مخزن الكائنات (photo_blob_key) لا في الجدول.
+export const accounts = sqliteTable("accounts", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull().default(""), // اسم المستخدم الظاهر في حسابه
+  email: text("email").notNull().unique(),
+  passwordHash: text("password_hash").notNull(),
+  birthDate: text("birth_date").notNull(), // تاريخ الميلاد بصيغة YYYY-MM-DD
+  photoBlobKey: text("photo_blob_key"),
+  // إيقاف الحساب من الإدارة (الأمان الاجتماعي): suspended_until فارغ = الحساب شغّال،
+  // وقيمة في المستقبل = موقوف لحد التاريخ ده (تاريخ بعيد جدًا = إيقاف دائم)،
+  // وsuspension_reason سبب الإيقاف اللي بيظهر للمستخدم الموقوف.
+  suspendedUntil: integer("suspended_until", { mode: "timestamp_ms" }),
+  suspensionReason: text("suspension_reason").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// أكواد استعادة كلمة المرور («نسيت كلمة المرور»): التطبيق بلا خادم بريد، فالاستعادة
+// بتتم داخل التطبيق نفسه: بعد التحقق من البريد وتاريخ الميلاد المسجّلين، بيتولّد كود
+// من ٦ أرقام بيظهر للمستخدم على الشاشة مرة واحدة، وبصمته بس هي اللي بتتحفظ هنا
+// (PBKDF2 زي كلمات المرور) مع وقت انتهاء (٣٠ دقيقة)؛ الكود بيتلغي بعد أول استخدام
+// ناجح أو بعد ٥ محاولات غلط (attempts).
+export const passwordResets = sqliteTable("password_resets", {
+  accountId: integer("account_id").primaryKey(),
+  codeHash: text("code_hash").notNull(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  attempts: integer("attempts").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// جلسات تسجيل الدخول: رمز عشوائي طويل يُحفظ عند المستخدم ويُرسل مع كل طلب حساب
+export const sessions = sqliteTable("sessions", {
+  token: text("token").primaryKey(),
+  accountId: integer("account_id").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// لوحة صدارة قسم «فليتنافس المتنافسون»: صف واحد لكل حساب فيه نقاطه في الأسبوع
+// الحالي (week_key هو تاريخ السبت بداية الأسبوع بصيغة YYYY-M-D) واختياره الظهور
+// في اللوحة أو إخفاء نفسه منها (visible). النقاط نفسها تُحسب وتُحفظ في تقدم كل
+// حساب، وهذا الجدول مجرد مرآة أسبوعية قابلة للترتيب بين الحسابات.
+export const leaderboard = sqliteTable("leaderboard", {
+  accountId: integer("account_id").primaryKey(),
+  weekKey: text("week_key").notNull(),
+  points: integer("points").notNull().default(0),
+  visible: integer("visible").notNull().default(1), // 1 ظاهر في اللوحة، 0 مخفي باختياره
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// قسم «اترك بصمة»: كل ما يكتبه مستخدم (كلمة طيبة، دعاء لغيره، فايدة مقترحة — حديث أو
+// دعاء أو قصة — أو صدقة جارية: إهداء ختمة أو تسبيحات بنية شخص) بيتحفظ هنا أولًا بحالة
+// «pending» (قيد المراجعة) ومش بيظهر للناس غير بعد موافقة الإدارة («approved»)،
+// والرفض «rejected» بيخفيه عن الناس ويفضل باين لصاحبه في صفحة «بصمتي» بحالته.
+// kind: word كلمة طيبة، dua دعاء لغيرك، benefit-hadith/benefit-dua/benefit-story فايدة،
+// sadaqa-khatma/sadaqa-tasbih صدقة جارية. extra: عنوان الفايدة ومصدرها، أو اسم من
+// أُهديت له الصدقة الجارية (بنية مين). photo_blob_key: صورة اختيارية يرفقها صاحب
+// البصمة مع أثره، بايتاتها في مخزن الكائنات لا في الجدول، وبتظهر مع البصمة بعد الموافقة.
+export const footprints = sqliteTable("footprints", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  accountId: integer("account_id").notNull(),
+  kind: text("kind").notNull(),
+  body: text("body").notNull(),
+  extra: text("extra").notNull().default(""),
+  photoBlobKey: text("photo_blob_key"),
+  status: text("status", { enum: ["pending", "approved", "rejected"] }).notNull().default("pending"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// تفاعلات «اترك بصمة»: «جزاك الله خيرًا» على الكلمة الطيبة والفايدة، و«آمين» على الدعاء
+// والصدقة الجارية. كل حساب له تفاعل واحد على العنصر الواحد (بيتلغي بدوسة تانية).
+export const footprintReactions = sqliteTable(
+  "footprint_reactions",
+  {
+    itemId: integer("item_id").notNull(),
+    accountId: integer("account_id").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (table) => [primaryKey({ columns: [table.itemId, table.accountId] })],
+);
+
+// قسم «منار» — ركن «اسأل منار»: سؤال يبعته مستخدم مسجّل، وبيتحفظ أولًا بحالة
+// «pending» (قيد المراجعة). الإدارة ترد عليه من مجلد «أسئلة منار» في لوحة التحكم:
+// الرد إما «خاص» (published = 0: السائل بس هو اللي يشوفه في «أسئلتي») أو «منشور»
+// (published = 1: يظهر سؤالًا وجوابًا لكل الناس في القسم بعد مراجعة الإدارة)،
+// والحالة تصبح «answered». الرفض «rejected» بيخفي السؤال عن الناس ويفضل باين
+// لصاحبه في «أسئلتي» بحالته. answer فاضي طول ما السؤال لسه قيد المراجعة.
+export const manarQuestions = sqliteTable("manar_questions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  accountId: integer("account_id").notNull(),
+  question: text("question").notNull(),
+  answer: text("answer").notNull().default(""),
+  published: integer("published").notNull().default(0), // 1 = الرد منشور لكل الناس، 0 = رد خاص للسائل
+  status: text("status", { enum: ["pending", "answered", "rejected"] }).notNull().default("pending"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// اعتماد كلمة مرور الإدارة (صف واحد id = 1): كلمة المرور لا تُحفظ نصًّا أبدًا —
+// بصمة PBKDF2 بملح عشوائي زي حسابات المستخدمين. الخادم وحده يتحقق منها: لا تُرسل
+// البصمة لأي عميل، وكل عمليات الإدارة (حفظ المحتوى، مراجعة البصمات وأسئلة منار،
+// إدارة الحسابات، رفع صور الإدارة) بتتطلب رمز جلسة إدارة صالح من admin_sessions.
+export const adminCredentials = sqliteTable("admin_credentials", {
+  id: integer("id").primaryKey(),
+  passwordHash: text("password_hash").notNull(),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// جلسات الإدارة: رمز عشوائي طويل يُصدر عند نجاح تسجيل دخول الإدارة (أو إعداد كلمة
+// المرور أول مرة) وينتهي بعد ١٢ ساعة؛ يُحذف عند الخروج من قسم الإدارة.
+export const adminSessions = sqliteTable("admin_sessions", {
+  token: text("token").primaryKey(),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// ---------- الأمان الاجتماعي: إبلاغ وحظر وإشعارات ----------
+// إبلاغات المستخدمين عن محتوى اجتماعي (بصمة في «اترك بصمة» أو سؤال/جواب منشور في
+// «اسأل منار» أو حساب نفسه): target_type footprint/manar/account، وtarget_id معرّف
+// العنصر المُبلَّغ عنه (أو معرّف الحساب في حالة الإبلاغ عن حساب)، وtarget_account_id
+// صاحب المحتوى. الحالة pending قيد مراجعة الإدارة، وبعد المراجعة reviewed (اتاخد
+// إجراء) أو dismissed (اتحفظ من غير إجراء).
+export const reports = sqliteTable("reports", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  reporterAccountId: integer("reporter_account_id").notNull(),
+  targetType: text("target_type").notNull(), // footprint | manar | account
+  targetId: integer("target_id").notNull(),
+  targetAccountId: integer("target_account_id").notNull(),
+  reason: text("reason").notNull().default(""),
+  details: text("details").notNull().default(""),
+  status: text("status", { enum: ["pending", "reviewed", "dismissed"] }).notNull().default("pending"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// حظر مستخدم لمستخدم: الحاجب ما بيشوفش بصمات المحظور ولا أسئلته المنشورة ولا اسمه
+// في لوحة المنافسة، والمحظور ما يقدرش يتفاعل مع بصمات الحاجب. الحظر شخصي تمامًا:
+// ما بيأثرش على ظهور المحظور لباقي الناس.
+export const blocks = sqliteTable(
+  "blocks",
+  {
+    blockerAccountId: integer("blocker_account_id").notNull(),
+    blockedAccountId: integer("blocked_account_id").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (table) => [primaryKey({ columns: [table.blockerAccountId, table.blockedAccountId] })],
+);
+
+// إشعارات جوه التطبيق: صف لكل إشعار بيوصّل لحساب بعينه — قبول بصمته أو رفضها، الرد
+// على سؤاله في منار، إيقاف حسابه أو فكّ إيقافه. kind بيحدد النوع، وref_type/ref_id
+// بيربطوا الإشعار بالعنصر صاحب الحدث (footprint/manar/account) عشان الواجهة تقدر
+// تودّي المستخدم لمكانه. is_read 0 = لسه ما اتقريش.
+export const appNotifications = sqliteTable("app_notifications", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  accountId: integer("account_id").notNull(),
+  kind: text("kind").notNull(), // footprint_approved | footprint_rejected | manar_answered | account_suspended | account_unsuspended
+  title: text("title").notNull(),
+  body: text("body").notNull().default(""),
+  refType: text("ref_type").notNull().default(""),
+  refId: integer("ref_id").notNull().default(0),
+  isRead: integer("is_read").notNull().default(0),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// إعدادات النشر والـAPK (صف واحد id = 1): هوية النشر العامة (الرابط العام واسم
+// حزمة الأندرويد وبصمة شهادة التوقيع ومفتاح VAPID العام) وبيانات خدمة الإيميل
+// الحقيقي لاستعادة كلمة المرور. email_api_key سرّ خادمي صرف: بيتحفظ هنا وبيُستخدم
+// من الخادم بس في إرسال الإيميلات، وممنوع يرجع في أي رد لأي عميل — حالة النشر
+// العامة (getPublishStatus) بترجع «email_configured» بس من غير أي سر.
+export const publishConfig = sqliteTable("publish_config", {
+  id: integer("id").primaryKey(),
+  publicUrl: text("public_url").notNull().default(""), // الرابط العام للنشر (دومين التطبيق لما يتنشر) — فاضي لحد ما المالك يحطه
+  packageName: text("package_name").notNull().default("com.sayahdin.app"), // معرّف حزمة الأندرويد في ملفات النشر المولّدة
+  sha256Fingerprint: text("sha256_fingerprint").notNull().default(""), // بصمة SHA-256 لشهادة توقيع التطبيق (لملف assetlinks.json)
+  emailFrom: text("email_from").notNull().default(""), // عنوان «من» لرسائل خدمة الإيميل (لازم يكون موثّقًا عند المزوّد)
+  emailApiKey: text("email_api_key").notNull().default(""), // مفتاح API لخدمة الإيميل (Resend) — سرّ خادمي لا يُرسل لأي عميل أبدًا
+  vapidPublicKey: text("vapid_public_key").notNull().default(""), // مفتاح VAPID العام لاشتراكات Web Push (الخاص بيتحط في خادم الإرسال وقت النشر)
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// اشتراكات Web Push: كل جهاز/متصفح بيشترك من «مركز النشر» بيتحفظ اشتراكه هنا
+// (endpoint فريد + مفاتيح التشفير) عشان خادم الإشعارات يقدر يبعت تنبيهات الأذان
+// والتذكيرات للجهاز والتطبيق مقفول بعد ربط مفتاح VAPID الخاص عند النشر.
+export const pushSubscriptions = sqliteTable("push_subscriptions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  accountId: integer("account_id").notNull().default(GUEST_ACCOUNT_ID),
+  endpoint: text("endpoint").notNull().unique(),
+  p256dh: text("p256dh").notNull().default(""),
+  auth: text("auth").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// بيانات المستخدم بصيغة مفتاح/قيمة: «prefs» للإعدادات و«progress» للتقدم،
+// وكلٌّ منهما محفوظ لكل حساب على حدة (account_id)، أما «admin» (محتوى الإدارة)
+// فعام لصاحب التطبيق ويُحفظ دائمًا في نطاق الضيف (account_id = 0).
+export const userData = sqliteTable(
+  "user_data",
+  {
+    key: text("key").notNull(),
+    accountId: integer("account_id").notNull().default(GUEST_ACCOUNT_ID),
+    value: text("value").notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+      .notNull()
+      .$defaultFn(() => new Date()),
+  },
+  (table) => [primaryKey({ columns: [table.key, table.accountId] })],
+);

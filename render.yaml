@@ -1,0 +1,24 @@
+# إعداد خدمة «سيهدين» على Render (Blueprint) — في جذر مشروع الخادم.
+# الاستخدام: من لوحة Render اختار New ← Blueprint ووصّل المستودع اللي فيه
+# الملف ده، فالخدمة بتتكوّن بالإعدادات دي جاهزة. ولو أنشأت Web Service
+# يدويًا واخترت نفس المستودع وDocker، Render بيقرأ الـDockerfile لوحده
+# والإعدادات اللي تحت دي هي نفس المطلوبة (الاسم sayahdin وFrankfurt).
+services:
+  - type: web
+    name: sayahdin
+    runtime: docker
+    region: frankfurt
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATA_DIR
+        value: /var/data
+    # للتشغيل الدائم ببيانات محفوظة (حسابات ومفضلة وبصمات ما تضيعش مع إعادة
+    # التشغيل أو النشر): غيّر plan فوق إلى starter وشيل علامات التعليق من
+    # القرص ده — الخدمات المجانية ما بتقبلش أقراصًا دائمة:
+    # disk:
+    #   name: sayahdin-data
+    #   mountPath: /var/data
+    #   sizeGB: 1

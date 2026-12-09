@@ -1,0 +1,2234 @@
+import { defineAction, z, type ActionsModule, type Ctx } from "./sdk";
+import { and, asc, eq } from "drizzle-orm";
+import * as schema from "./schema";
+
+const favoriteSchema = z.object({
+  id: z.number(),
+  itemKey: z.string(),
+  itemType: z.string(),
+  title: z.string(),
+  body: z.string(),
+  meta: z.string(),
+  createdAt: z.string(),
+});
+
+const okResponse = z.object({ ok: z.literal(true) });
+
+// ---------- حسابات المستخدمين ----------
+// كلمات المرور لا تُحفظ نصًّا صريحًا أبدًا: تُشتق بصمة PBKDF2-SHA256 (١٠٠ ألف دورة)
+// بملح عشوائي مختلف لكل حساب، وتُحفظ البصمة بصيغة pbkdf2$iterations$salt_b64$hash_b64.
+// التحقق يعيد الاشتقاق بنفس الملح ويقارن البصمتين.
+const PBKDF2_ITERATIONS = 100000;
+
+function bytesToB64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 8192) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(bin);
+}
+function b64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+async function pbkdf2(password: string, salt: Uint8Array, iterations: number): Promise<Uint8Array> {
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt: salt as never, iterations, hash: "SHA-256" },
+    key,
+    256,
+  );
+  return new Uint8Array(bits);
+}
+async function hashAccountPassword(password: string): Promise<string> {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const hash = await pbkdf2(password, salt, PBKDF2_ITERATIONS);
+  return `pbkdf2$${PBKDF2_ITERATIONS}$${bytesToB64(salt)}$${bytesToB64(hash)}`;
+}
+async function verifyAccountPassword(password: string, stored: string): Promise<boolean> {
+  const parts = stored.split("$");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2") return false;
+  const iterations = Number(parts[1]);
+  if (!Number.isFinite(iterations) || iterations < 1) return false;
+  try {
+    const salt = b64ToBytes(parts[2] ?? "");
+    const expected = b64ToBytes(parts[3] ?? "");
+    const actual = await pbkdf2(password, salt, iterations);
+    if (actual.length !== expected.length) return false;
+    let diff = 0;
+    for (let i = 0; i < actual.length; i++) diff |= (actual[i] ?? 0) ^ (expected[i] ?? 0);
+    return diff === 0;
+  } catch {
+    return false;
+  }
+}
+// نطاق البيانات: المفضلة والتقدم والإعدادات مربوطة بكل حساب على حدة.
+// رمز جلسة صالح → بيانات حسابه؛ وبلا رمز (أو رمز منتهٍ) → نطاق الضيف (0)،
+// فيفضل وضع الضيف شغال زي ما هو. محتوى الإدارة وحده عام ويُقرأ/يُحفظ دائمًا من نطاق الضيف.
+async function accountIdForToken(ctx: Ctx, token: string): Promise<number> {
+  if (!token) return schema.GUEST_ACCOUNT_ID;
+  const db = ctx.db<typeof schema>();
+  const sess = await db.select().from(schema.sessions).where(eq(schema.sessions.token, token));
+  return sess[0]?.accountId ?? schema.GUEST_ACCOUNT_ID;
+}
+
+function newSessionToken(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// ---------- حماية الإدارة (الخادم يتحقق، مش الواجهة) ----------
+// قبل هذا التعديل كانت كلمة مرور الإدارة بوابة واجهة فقط: بصمتها (SHA-256 في العميل)
+// محفوظة داخل محتوى الإدارة نفسه وتُرسل لكل عميل. دلوقتي البصمة عند الخادم وحده
+// (PBKDF2 في admin_credentials)، والدخول بيصدر رمز جلسة إدارة منتهي الصلاحية.
+// الترحيل: لو لسه مفيش اعتماد خادمي وفيه بصمة قديمة في محتوى الإدارة، تسجيل الدخول
+// بيتحقق منها بنفس خوارزمية العميل القديمة، وعند النجاح بيكتب اعتماد PBKDF2 جديد
+// ويمسح البصمة القديمة من محتوى الإدارة نهائيًا.
+async function legacyAdminHash(password: string): Promise<string> {
+  try {
+    if (typeof crypto !== "undefined" && crypto.subtle) {
+      const data = new TextEncoder().encode(`admin:${password}`);
+      const digest = await crypto.subtle.digest("SHA-256", data);
+      return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+    }
+    throw new Error("no-subtle");
+  } catch {
+    let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+    const s = `admin:${password}`;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return `fallback-${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
+  }
+}
+
+function getDb(ctx: Ctx) {
+  return ctx.db<typeof schema>();
+}
+type AdminDb = ReturnType<typeof getDb>;
+
+async function readAdminJsonRaw(db: AdminDb): Promise<string> {
+  const rows = await db
+    .select()
+    .from(schema.userData)
+    .where(and(eq(schema.userData.key, "admin"), eq(schema.userData.accountId, schema.GUEST_ACCOUNT_ID)));
+  return rows[0]?.value ?? "{}";
+}
+
+async function writeAdminJsonRaw(db: AdminDb, value: string): Promise<void> {
+  await db
+    .insert(schema.userData)
+    .values({ key: "admin", accountId: schema.GUEST_ACCOUNT_ID, value, updatedAt: new Date() })
+    .onConflictDoUpdate({
+      target: [schema.userData.key, schema.userData.accountId],
+      set: { value, updatedAt: new Date() },
+    });
+}
+
+// بيشيل أي بصمة كلمة مرور قديمة من محتوى الإدارة قبل ما يتحفظ أو يتبعت لأي عميل
+function stripAdminPasswordHash(adminJson: string): { json: string; legacyHash: string } {
+  try {
+    const parsed: unknown = JSON.parse(adminJson);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>;
+      const legacy = typeof obj.passwordHash === "string" ? obj.passwordHash : "";
+      if ("passwordHash" in obj) {
+        delete obj.passwordHash;
+        return { json: JSON.stringify(obj), legacyHash: legacy };
+      }
+      return { json: adminJson, legacyHash: legacy };
+    }
+  } catch { /* محتوى غير سليم: يمر زي ما هو من غير بصمة */ }
+  return { json: adminJson, legacyHash: "" };
+}
+
+async function adminCredentialRow(db: AdminDb) {
+  const rows = await db.select().from(schema.adminCredentials).where(eq(schema.adminCredentials.id, 1));
+  return rows[0] ?? null;
+}
+
+// هل للإدارة كلمة مرور أصلًا؟ (اعتماد خادمي، أو بصمة قديمة لسه ما اترحّلتش)
+async function adminHasPassword(db: AdminDb): Promise<boolean> {
+  if (await adminCredentialRow(db)) return true;
+  const { legacyHash } = stripAdminPasswordHash(await readAdminJsonRaw(db));
+  return legacyHash !== "";
+}
+
+async function issueAdminToken(db: AdminDb): Promise<string> {
+  const token = newSessionToken();
+  const now = Date.now();
+  await db.insert(schema.adminSessions).values({
+    token,
+    expiresAt: new Date(now + 12 * 60 * 60 * 1000),
+    createdAt: new Date(now),
+  });
+  // تنظيف انتهازي للجلسات المنتهية
+  const all = await db.select().from(schema.adminSessions);
+  for (const s of all) {
+    if (s.token !== token && s.expiresAt.getTime() <= now) {
+      await db.delete(schema.adminSessions).where(eq(schema.adminSessions.token, s.token));
+    }
+  }
+  return token;
+}
+
+async function requireAdmin(ctx: Ctx, token: string): Promise<void> {
+  if (!token) throw new Error("انتهت جلسة الإدارة، اقفل قسم الإدارة وافتحه من جديد بكلمة المرور");
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.adminSessions).where(eq(schema.adminSessions.token, token));
+  const s = rows[0];
+  if (!s || s.expiresAt.getTime() <= Date.now()) {
+    throw new Error("انتهت جلسة الإدارة، اقفل قسم الإدارة وافتحه من جديد بكلمة المرور");
+  }
+}
+// ---------- النشر والـAPK: إعدادات النشر وخدمة الإيميل الحقيقي واشتراكات Push ----------
+// صف إعدادات النشر الوحيد (id = 1) أو القيم الافتراضية لو لسه ما اتحفظش.
+// المفتاح السري (emailApiKey) بيُقرأ من هنا للاستخدام الخادمي بس، وممنوع يتحط
+// في أي response — ردود الأفعال بترجع حالة «مهيّأ/مش مهيّأ» بس.
+type PublishConfigRow = typeof schema.publishConfig.$inferSelect;
+const PUBLISH_DEFAULTS = {
+  publicUrl: "",
+  packageName: "com.sayahdin.app",
+  sha256Fingerprint: "",
+  emailFrom: "",
+  emailApiKey: "",
+  vapidPublicKey: "",
+};
+async function publishConfigRow(db: AdminDb): Promise<PublishConfigRow | null> {
+  const rows = await db.select().from(schema.publishConfig).where(eq(schema.publishConfig.id, 1));
+  return rows[0] ?? null;
+}
+async function publishConfigValues(db: AdminDb): Promise<typeof PUBLISH_DEFAULTS> {
+  const row = await publishConfigRow(db);
+  if (!row) return { ...PUBLISH_DEFAULTS };
+  return {
+    publicUrl: row.publicUrl,
+    packageName: row.packageName || PUBLISH_DEFAULTS.packageName,
+    sha256Fingerprint: row.sha256Fingerprint,
+    emailFrom: row.emailFrom,
+    emailApiKey: row.emailApiKey,
+    vapidPublicKey: row.vapidPublicKey,
+  };
+}
+
+// إرسال إيميل حقيقي عبر واجهة Resend (https://api.resend.com/emails) بمفتاح
+// المالك المحفوظ خادميًا. بيرجع true بس لو المزوّد أكّد الاستلام (HTTP 2xx)؛
+// أي غياب للتهيئة أو فشل في الشبكة/المزوّد بيرجع false والاستعادة بترجع لعرض
+// الكود على الشاشة زي ما كانت، من غير ما تضيع على المستخدم.
+async function sendEmailViaProvider(cfg: typeof PUBLISH_DEFAULTS, to: string, subject: string, text: string): Promise<boolean> {
+  if (!cfg.emailFrom || !cfg.emailApiKey) return false;
+  try {
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cfg.emailApiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ from: cfg.emailFrom, to: [to], subject, text }),
+      signal: AbortSignal.timeout(20000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+function isValidBirthDate(value: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!m) return false;
+  const y = Number(m[1]); const mo = Number(m[2]); const d = Number(m[3]);
+  if (y < 1900 || mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  const date = new Date(y, mo - 1, d);
+  if (date.getFullYear() !== y || date.getMonth() !== mo - 1 || date.getDate() !== d) return false;
+  return date.getTime() <= Date.now();
+}
+
+const accountSchema = z.object({
+  id: z.number(),
+  name: z.string(),
+  email: z.string(),
+  birthDate: z.string(),
+  photoUrl: z.string(),
+  createdAt: z.string(),
+  suspended: z.boolean(),
+  suspendedUntil: z.string(),
+  suspensionReason: z.string(),
+});
+const authResponse = z.object({
+  ok: z.boolean(),
+  error: z.string(),
+  token: z.string(),
+  account: accountSchema.nullable(),
+});
+type AccountRow = typeof schema.accounts.$inferSelect;
+type AuthResult = z.infer<typeof authResponse>;
+
+function isAccountSuspended(row: AccountRow): boolean {
+  return !!row.suspendedUntil && row.suspendedUntil.getTime() > Date.now();
+}
+function suspensionMessage(row: AccountRow): string {
+  const until = row.suspendedUntil;
+  const permanent = !!until && until.getFullYear() >= 9000;
+  const when = permanent || !until
+    ? "لأجل غير مسمّى"
+    : `حتى ${new Intl.DateTimeFormat("ar-EG", { day: "numeric", month: "long", year: "numeric" }).format(until)}`;
+  const reason = row.suspensionReason.trim();
+  return `حسابك موقوف ${when}${reason ? ` — السبب: ${reason}` : ""}. لو شايف إن ده غلط، تواصل مع إدارة التطبيق.`;
+}
+async function accountOut(ctx: { blobs: { getUrl(key: string): Promise<string> } }, row: AccountRow): Promise<z.infer<typeof accountSchema>> {
+  return {
+    id: row.id,
+    name: row.name,
+    email: row.email,
+    birthDate: row.birthDate,
+    photoUrl: row.photoBlobKey ? await ctx.blobs.getUrl(row.photoBlobKey) : "",
+    createdAt: row.createdAt.toISOString(),
+    suspended: isAccountSuspended(row),
+    suspendedUntil: row.suspendedUntil ? row.suspendedUntil.toISOString() : "",
+    suspensionReason: row.suspensionReason ?? "",
+  };
+}
+
+// ---------- الأمان الاجتماعي: مساعدات الحظر والإيقاف والإشعارات ----------
+type SocialDb = ReturnType<typeof getDb>;
+
+async function accountRowById(db: SocialDb, id: number): Promise<AccountRow | null> {
+  if (!id || id === schema.GUEST_ACCOUNT_ID) return null;
+  const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.id, id));
+  return rows[0] ?? null;
+}
+
+// بيرجع خطأ الإيقاف لو حساب صاحب الجلسة موقوف، وnull لو شغّال أو ضيف.
+// بيُستخدم في كل إجراء نشر/تفاعل: الموقوف يقدر يقرا بس، ما يقدرش ينشر ولا يتفاعل.
+async function suspendedErrorForToken(ctx: Ctx, token: string): Promise<string | null> {
+  const db = ctx.db<typeof schema>();
+  const accountId = await accountIdForToken(ctx, token);
+  if (accountId === schema.GUEST_ACCOUNT_ID) return null;
+  const row = await accountRowById(db, accountId);
+  if (row && isAccountSuspended(row)) return suspensionMessage(row);
+  return null;
+}
+
+// معرّفات الحسابات اللي صاحب الجلسة حاظرهم (مجموعة فاضية للضيف)
+async function blockedIdsFor(db: SocialDb, accountId: number): Promise<Set<number>> {
+  if (!accountId || accountId === schema.GUEST_ACCOUNT_ID) return new Set();
+  const rows = await db.select().from(schema.blocks).where(eq(schema.blocks.blockerAccountId, accountId));
+  return new Set(rows.map((r) => r.blockedAccountId));
+}
+
+// هل فيه حظر في أي اتجاه بين حسابين؟ (بيمنع التفاعل بينهم في الاتجاهين)
+async function hasBlockBetween(db: SocialDb, a: number, b: number): Promise<boolean> {
+  if (!a || !b || a === b) return false;
+  const rows = await db.select().from(schema.blocks);
+  return rows.some(
+    (r) => (r.blockerAccountId === a && r.blockedAccountId === b) || (r.blockerAccountId === b && r.blockedAccountId === a),
+  );
+}
+
+// معرّفات الحسابات الموقوفة حاليًا (محتواها العام بيختفي عن الناس طول الإيقاف)
+async function suspendedAccountIds(db: SocialDb): Promise<Set<number>> {
+  const accs = await db.select().from(schema.accounts);
+  return new Set(accs.filter((a) => isAccountSuspended(a)).map((a) => a.id));
+}
+
+async function createAppNotification(
+  db: SocialDb,
+  p: { accountId: number; kind: string; title: string; body: string; refType?: string; refId?: number },
+): Promise<void> {
+  if (!p.accountId || p.accountId === schema.GUEST_ACCOUNT_ID) return;
+  await db.insert(schema.appNotifications).values({
+    accountId: p.accountId,
+    kind: p.kind,
+    title: p.title,
+    body: p.body,
+    refType: p.refType ?? "",
+    refId: p.refId ?? 0,
+    isRead: 0,
+  });
+}
+
+const photoFields = {
+  photoBase64: z.string().max(1400000).default(""),
+  photoMime: z.string().max(40).default(""),
+};
+
+// تفسير الآية: سبعة تفاسير من واجهة Quran.com العامة (معرّفات مواردها العربية)، وتفسير
+// الجلالين من AlQuran Cloud (يحتاج رقم الآية العام في المصحف كله، فيُحسب من أعداد الآيات)
+const TAFSIR_QURAN_COM: Record<string, number> = {
+  muyassar: 16,
+  saadi: 91,
+  "ibn-kathir": 14,
+  tabari: 15,
+  qurtubi: 90,
+  baghawi: 94,
+  wasit: 93,
+};
+// عدد آيات كل سورة بالترتيب (المجموع 6236) لحساب الرقم العام للآية
+const SURAHS_AYAHS = [
+  7, 286, 200, 176, 120, 165, 206, 75, 129, 109, 123, 111, 43, 52, 99, 128, 111, 110, 98, 135,
+  112, 78, 118, 64, 77, 227, 93, 88, 69, 60, 34, 30, 73, 54, 45, 83, 182, 88, 75, 85,
+  54, 53, 89, 59, 37, 35, 38, 29, 18, 45, 60, 49, 62, 55, 78, 96, 29, 22, 24, 13,
+  14, 11, 11, 18, 12, 12, 30, 52, 52, 44, 28, 28, 20, 56, 40, 31, 50, 40, 46, 42,
+  29, 19, 36, 25, 22, 17, 19, 26, 30, 20, 15, 21, 11, 8, 8, 19, 5, 8, 8, 11,
+  11, 8, 3, 9, 5, 4, 7, 3, 6, 3, 5, 4, 5, 6,
+];
+
+function stripTafsirHtml(html: string): string {
+  return html
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|h\d|li)>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n\s*\n+/g, "\n\n")
+    .trim();
+}
+
+export const Actions = {
+  getUserData: defineAction({
+    description: "Returns the favorites, preferences, and reading progress of the account owning the session token (or the guest scope when there is no valid token), plus the shared admin content.",
+    request: z.object({ token: z.string().max(200).default("") }),
+    response: z.object({
+      favorites: z.array(favoriteSchema),
+      prefsJson: z.string(),
+      progressJson: z.string(),
+      adminJson: z.string(),
+      adminHasPassword: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const accountId = await accountIdForToken(ctx, args.token);
+      const favs = await db
+        .select()
+        .from(schema.favorites)
+        .where(eq(schema.favorites.accountId, accountId))
+        .orderBy(asc(schema.favorites.id));
+      const rows = await db.select().from(schema.userData);
+      const scoped = new Map(
+        rows.filter((r) => r.accountId === accountId).map((r) => [r.key, r.value]),
+      );
+      const shared = new Map(
+        rows.filter((r) => r.accountId === schema.GUEST_ACCOUNT_ID).map((r) => [r.key, r.value]),
+      );
+      // بصمة كلمة مرور الإدارة ما بتتبعتش لأي عميل أبدًا: بتتشال من المحتوى هنا،
+      // والعميل يعرف بس هل الإدارة ليها كلمة مرور ولا لسه (عشان يعرض الإعداد أو الفتح)
+      const adminStripped = stripAdminPasswordHash(shared.get("admin") ?? "{}");
+      return {
+        favorites: favs.map((f) => ({
+          id: f.id,
+          itemKey: f.itemKey,
+          itemType: f.itemType,
+          title: f.title,
+          body: f.body,
+          meta: f.meta,
+          createdAt: f.createdAt.toISOString(),
+        })),
+        prefsJson: scoped.get("prefs") ?? "{}",
+        progressJson: scoped.get("progress") ?? "{}",
+        adminJson: adminStripped.json,
+        adminHasPassword: (await adminCredentialRow(db)) !== null || adminStripped.legacyHash !== "",
+      };
+    },
+  }),
+
+  toggleFavorite: defineAction({
+    description: "Adds a favorite item or removes it if it is already favorited, within the scope of the account owning the session token (or the guest scope).",
+    request: z.object({
+      token: z.string().max(200).default(""),
+      itemKey: z.string().min(1).max(200),
+      itemType: z.string().min(1).max(40),
+      title: z.string().min(1).max(300),
+      body: z.string().min(1).max(20000),
+      meta: z.string().max(500).default(""),
+    }),
+    response: z.object({ ok: z.literal(true), favorited: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; favorited: boolean }> {
+      const db = ctx.db<typeof schema>();
+      const accountId = await accountIdForToken(ctx, args.token);
+      const scope = and(
+        eq(schema.favorites.accountId, accountId),
+        eq(schema.favorites.itemKey, args.itemKey),
+      );
+      const existing = await db.select().from(schema.favorites).where(scope);
+      if (existing.length > 0) {
+        await db.delete(schema.favorites).where(scope);
+        ctx.invalidateQueries();
+        return { ok: true, favorited: false };
+      }
+      await db.insert(schema.favorites).values({
+        itemKey: args.itemKey,
+        itemType: args.itemType,
+        title: args.title,
+        body: args.body,
+        meta: args.meta,
+        accountId,
+      });
+      ctx.invalidateQueries();
+      return { ok: true, favorited: true };
+    },
+  }),
+
+  getTafsir: defineAction({
+    description: "Fetches the tafsir (explanation) of one ayah from public Quran sources: seven Arabic tafsirs from the Quran.com API and Tafsir al-Jalalayn from AlQuran Cloud. Needs internet; returns ok:false when the source cannot be reached.",
+    request: z.object({
+      tafsir: z.enum(["muyassar", "saadi", "ibn-kathir", "tabari", "qurtubi", "baghawi", "wasit", "jalalayn"]),
+      surah: z.number().int().min(1).max(114),
+      ayah: z.number().int().min(1).max(286),
+    }),
+    response: z.object({ ok: z.boolean(), text: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; text: string }> {
+      void ctx;
+      try {
+        if (args.tafsir === "jalalayn") {
+          let global = args.ayah;
+          for (let i = 0; i < args.surah - 1; i++) global += SURAHS_AYAHS[i] ?? 0;
+          const res = await fetch(`https://api.alquran.cloud/v1/ayah/${global}/ar.jalalayn`, {
+            signal: AbortSignal.timeout(20000),
+          });
+          if (!res.ok) return { ok: false, text: "" };
+          const data = (await res.json()) as { data?: { text?: string } };
+          const text = (data.data?.text ?? "").trim();
+          return text ? { ok: true, text } : { ok: false, text: "" };
+        }
+        const id = TAFSIR_QURAN_COM[args.tafsir] ?? 16;
+        const res = await fetch(`https://api.quran.com/api/v4/tafsirs/${id}/by_ayah/${args.surah}:${args.ayah}`, {
+          signal: AbortSignal.timeout(20000),
+        });
+        if (!res.ok) return { ok: false, text: "" };
+        const data = (await res.json()) as { tafsir?: { text?: string } };
+        const text = stripTafsirHtml(data.tafsir?.text ?? "");
+        return text ? { ok: true, text } : { ok: false, text: "" };
+      } catch {
+        return { ok: false, text: "" };
+      }
+    },
+  }),
+
+  savePrefs: defineAction({
+    description: "Saves the app preferences (dark mode, font size, notifications) for the account owning the session token (or the guest scope).",
+    request: z.object({ token: z.string().max(200).default(""), prefsJson: z.string().max(4000) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const accountId = await accountIdForToken(ctx, args.token);
+      await db
+        .insert(schema.userData)
+        .values({ key: "prefs", accountId, value: args.prefsJson, updatedAt: new Date() })
+        .onConflictDoUpdate({
+          target: [schema.userData.key, schema.userData.accountId],
+          set: { value: args.prefsJson, updatedAt: new Date() },
+        });
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  saveAdminContent: defineAction({
+    description: "Saves the admin-managed content (custom items, hidden built-in ids, and owner settings). Requires a valid admin session token issued by adminLogin/adminSetupPassword — the server verifies it; the admin password hash is never stored inside this content.",
+    request: z.object({ adminToken: z.string().max(200).default(""), adminJson: z.string().max(1000000) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      // محتوى الإدارة عام لصاحب التطبيق: يُحفظ دائمًا في النطاق المشترك (الضيف = 0)،
+      // وأي بصمة كلمة مرور قديمة جوه المحتوى الوارد بتتشال قبل الحفظ
+      const { json } = stripAdminPasswordHash(args.adminJson);
+      await writeAdminJsonRaw(db, json);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  adminSetupPassword: defineAction({
+    description: "Sets the admin password for the first time (only while no admin credential exists yet, server-side or legacy). Stores only a PBKDF2 hash on the server and returns an admin session token.",
+    request: z.object({ password: z.string().min(4).max(200) }),
+    response: z.object({ ok: z.boolean(), error: z.string(), token: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string; token: string }> {
+      const db = ctx.db<typeof schema>();
+      if (await adminHasPassword(db)) {
+        return { ok: false, error: "كلمة مرور الإدارة موجودة أصلًا، سجّل الدخول بيها", token: "" };
+      }
+      const passwordHash = await hashAccountPassword(args.password);
+      await db
+        .insert(schema.adminCredentials)
+        .values({ id: 1, passwordHash, updatedAt: new Date() })
+        .onConflictDoUpdate({ target: schema.adminCredentials.id, set: { passwordHash, updatedAt: new Date() } });
+      const token = await issueAdminToken(db);
+      ctx.invalidateQueries();
+      return { ok: true, error: "", token };
+    },
+  }),
+
+  adminLogin: defineAction({
+    description: "Verifies the admin password on the server and returns a 12-hour admin session token. Migrates a legacy client-side password hash (from older admin content) to a server-side PBKDF2 credential on first successful login and removes the legacy hash from the stored admin content.",
+    request: z.object({ password: z.string().min(1).max(200) }),
+    response: z.object({ ok: z.boolean(), error: z.string(), token: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string; token: string }> {
+      const fail = { ok: false, error: "كلمة المرور غير صحيحة", token: "" };
+      const db = ctx.db<typeof schema>();
+      const cred = await adminCredentialRow(db);
+      if (cred) {
+        const valid = await verifyAccountPassword(args.password, cred.passwordHash);
+        if (!valid) return fail;
+        const token = await issueAdminToken(db);
+        return { ok: true, error: "", token };
+      }
+      // ترحيل الاعتماد القديم: البصمة كانت محفوظة في محتوى الإدارة نفسه
+      const raw = await readAdminJsonRaw(db);
+      const { json, legacyHash } = stripAdminPasswordHash(raw);
+      if (!legacyHash) return { ok: false, error: "لسه مفيش كلمة مرور للإدارة، اعمل واحدة الأول", token: "" };
+      const candidate = await legacyAdminHash(args.password);
+      if (candidate !== legacyHash) return fail;
+      const passwordHash = await hashAccountPassword(args.password);
+      await db
+        .insert(schema.adminCredentials)
+        .values({ id: 1, passwordHash, updatedAt: new Date() })
+        .onConflictDoUpdate({ target: schema.adminCredentials.id, set: { passwordHash, updatedAt: new Date() } });
+      await writeAdminJsonRaw(db, json); // المحتوى من غير البصمة القديمة
+      const token = await issueAdminToken(db);
+      ctx.invalidateQueries();
+      return { ok: true, error: "", token };
+    },
+  }),
+
+  adminChangePassword: defineAction({
+    description: "Changes the admin password from inside the admin section: requires a valid admin session and the current password, then stores the new password as a server-side PBKDF2 hash.",
+    request: z.object({
+      adminToken: z.string().max(200).default(""),
+      currentPassword: z.string().min(1).max(200),
+      newPassword: z.string().min(4).max(200),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      const cred = await adminCredentialRow(db);
+      if (cred) {
+        const valid = await verifyAccountPassword(args.currentPassword, cred.passwordHash);
+        if (!valid) return { ok: false, error: "كلمة المرور الحالية غير صحيحة" };
+      } else {
+        // لسه ما اترحّلتش: التحقق من البصمة القديمة
+        const { legacyHash } = stripAdminPasswordHash(await readAdminJsonRaw(db));
+        if (!legacyHash || (await legacyAdminHash(args.currentPassword)) !== legacyHash) {
+          return { ok: false, error: "كلمة المرور الحالية غير صحيحة" };
+        }
+      }
+      const passwordHash = await hashAccountPassword(args.newPassword);
+      await db
+        .insert(schema.adminCredentials)
+        .values({ id: 1, passwordHash, updatedAt: new Date() })
+        .onConflictDoUpdate({ target: schema.adminCredentials.id, set: { passwordHash, updatedAt: new Date() } });
+      // أي بصمة قديمة فاضلة في المحتوى بتتشال كمان
+      const raw = await readAdminJsonRaw(db);
+      const { json, legacyHash } = stripAdminPasswordHash(raw);
+      if (legacyHash) await writeAdminJsonRaw(db, json);
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  adminLogout: defineAction({
+    description: "Ends an admin session by deleting its token (called when the owner leaves the admin section).",
+    request: z.object({ adminToken: z.string().max(200).default("") }),
+    response: okResponse,
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      if (args.adminToken) {
+        await db.delete(schema.adminSessions).where(eq(schema.adminSessions.token, args.adminToken));
+      }
+      return { ok: true };
+    },
+  }),
+
+  getAdminOverview: defineAction({
+    description: "Admin-only overview: app statistics (accounts, favorites, pending footprints and Manar questions, leaderboard accounts) and the accounts list with each account's favorites count, for the «الحسابات والإحصائيات» admin folder. Requires a valid admin session.",
+    request: z.object({ adminToken: z.string().max(200).default("") }),
+    response: z.object({
+      accountsCount: z.number(),
+      favoritesCount: z.number(),
+      footprintsPending: z.number(),
+      footprintsApproved: z.number(),
+      manarPending: z.number(),
+      leaderboardAccounts: z.number(),
+      reportsPending: z.number(),
+      suspendedCount: z.number(),
+      accounts: z.array(z.object({
+        id: z.number(),
+        name: z.string(),
+        email: z.string(),
+        birthDate: z.string(),
+        createdAt: z.string(),
+        favoritesCount: z.number(),
+        hasPhoto: z.boolean(),
+        suspended: z.boolean(),
+        suspendedUntil: z.string(),
+        suspensionReason: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      const accs = await db.select().from(schema.accounts).orderBy(asc(schema.accounts.id));
+      const favs = await db.select().from(schema.favorites);
+      const favCounts = new Map<number, number>();
+      for (const f of favs) favCounts.set(f.accountId, (favCounts.get(f.accountId) ?? 0) + 1);
+      const fps = await db.select().from(schema.footprints);
+      const mqs = await db.select().from(schema.manarQuestions);
+      const lb = await db.select().from(schema.leaderboard);
+      const reps = await db.select().from(schema.reports);
+      return {
+        accountsCount: accs.length,
+        favoritesCount: favs.length,
+        footprintsPending: fps.filter((f) => f.status === "pending").length,
+        footprintsApproved: fps.filter((f) => f.status === "approved").length,
+        manarPending: mqs.filter((q) => q.status === "pending").length,
+        leaderboardAccounts: lb.length,
+        reportsPending: reps.filter((r) => r.status === "pending").length,
+        suspendedCount: accs.filter((a) => isAccountSuspended(a)).length,
+        accounts: accs.slice(0, 200).map((a) => ({
+          id: a.id,
+          name: a.name,
+          email: a.email,
+          birthDate: a.birthDate,
+          createdAt: a.createdAt.toISOString(),
+          favoritesCount: favCounts.get(a.id) ?? 0,
+          hasPhoto: a.photoBlobKey !== null && a.photoBlobKey !== "",
+          suspended: isAccountSuspended(a),
+          suspendedUntil: a.suspendedUntil ? a.suspendedUntil.toISOString() : "",
+          suspensionReason: a.suspensionReason ?? "",
+        })),
+      };
+    },
+  }),
+
+  adminDeleteAccount: defineAction({
+    description: "Admin-only: permanently deletes a user account and all its data (sessions, favorites, preferences/progress, leaderboard row, footprints and their reactions, Manar questions, password resets) — the same cascade as a user deleting their own account, without needing the account's password. Requires a valid admin session.",
+    request: z.object({ adminToken: z.string().max(200).default(""), accountId: z.number().int().min(1) }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.id, args.accountId));
+      if (!rows[0]) return { ok: false, error: "الحساب غير موجود" };
+      const accountId = args.accountId;
+      const myFootprints = await db.select().from(schema.footprints).where(eq(schema.footprints.accountId, accountId));
+      for (const f of myFootprints) {
+        await db.delete(schema.footprintReactions).where(eq(schema.footprintReactions.itemId, f.id));
+      }
+      await db.delete(schema.footprintReactions).where(eq(schema.footprintReactions.accountId, accountId));
+      await db.delete(schema.footprints).where(eq(schema.footprints.accountId, accountId));
+      await db.delete(schema.manarQuestions).where(eq(schema.manarQuestions.accountId, accountId));
+      await db.delete(schema.favorites).where(eq(schema.favorites.accountId, accountId));
+      await db.delete(schema.userData).where(eq(schema.userData.accountId, accountId));
+      await db.delete(schema.leaderboard).where(eq(schema.leaderboard.accountId, accountId));
+      await db.delete(schema.passwordResets).where(eq(schema.passwordResets.accountId, accountId));
+      await db.delete(schema.reports).where(eq(schema.reports.reporterAccountId, accountId));
+      await db.delete(schema.reports).where(eq(schema.reports.targetAccountId, accountId));
+      await db.delete(schema.blocks).where(eq(schema.blocks.blockerAccountId, accountId));
+      await db.delete(schema.blocks).where(eq(schema.blocks.blockedAccountId, accountId));
+      await db.delete(schema.appNotifications).where(eq(schema.appNotifications.accountId, accountId));
+      await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.accountId, accountId));
+      await db.delete(schema.sessions).where(eq(schema.sessions.accountId, accountId));
+      await db.delete(schema.accounts).where(eq(schema.accounts.id, accountId));
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  uploadAdminImage: defineAction({
+    description: "Admin-only: stores an image uploaded from the admin section (e.g. a «لطف» sticker for an added wheel message) as an owned blob and returns its key and URL. Requires a valid admin session.",
+    request: z.object({
+      adminToken: z.string().max(200).default(""),
+      dataBase64: z.string().min(1).max(1400000),
+      mimeType: z.string().max(40).default("image/jpeg"),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string(), key: z.string(), url: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string; key: string; url: string }> {
+      await requireAdmin(ctx, args.adminToken);
+      const rand = Array.from(crypto.getRandomValues(new Uint8Array(8))).map((b) => b.toString(16).padStart(2, "0")).join("");
+      const key = `admin-images/${Date.now()}-${rand}`;
+      await ctx.blobs.put(key, b64ToBytes(args.dataBase64), { contentType: args.mimeType || "image/jpeg" });
+      return { ok: true, error: "", key, url: await ctx.blobs.getUrl(key) };
+    },
+  }),
+
+  getAdminImageUrls: defineAction({
+    description: "Resolves display URLs for admin-uploaded image blob keys (admin-images/…) so clients can render owner-added images such as «لطف» stickers.",
+    request: z.object({ keys: z.array(z.string().max(200)).max(60) }),
+    response: z.object({ urls: z.record(z.string(), z.string()) }),
+    async handler(ctx, args): Promise<{ urls: Record<string, string> }> {
+      const urls: Record<string, string> = {};
+      for (const key of args.keys) {
+        if (!key.startsWith("admin-images/")) continue;
+        try {
+          urls[key] = await ctx.blobs.getUrl(key);
+        } catch { /* مفتاح مش موجود: يتساب من غير رابط */ }
+      }
+      return { urls };
+    },
+  }),
+
+  saveProgress: defineAction({
+    description: "Saves the reading progress (wird, khatma, azkar, stories, mushaf bookmarks, chick message inbox archive) for the account owning the session token (or the guest scope).",
+    request: z.object({ token: z.string().max(200).default(""), progressJson: z.string().max(60000) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const accountId = await accountIdForToken(ctx, args.token);
+      await db
+        .insert(schema.userData)
+        .values({ key: "progress", accountId, value: args.progressJson, updatedAt: new Date() })
+        .onConflictDoUpdate({
+          target: [schema.userData.key, schema.userData.accountId],
+          set: { value: args.progressJson, updatedAt: new Date() },
+        });
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  registerAccount: defineAction({
+    description: "Creates a new user account with name, email, birth date, optional profile photo, and a PBKDF2-hashed password (never stored in plain text), then starts a login session.",
+    request: z.object({
+      name: z.string().trim().min(1).max(100),
+      email: z.string().trim().toLowerCase().email().max(254),
+      password: z.string().min(6).max(200),
+      birthDate: z.string().max(10),
+      ...photoFields,
+    }),
+    response: authResponse,
+    async handler(ctx, args): Promise<AuthResult> {
+      const fail = (error: string): AuthResult => ({ ok: false, error, token: "", account: null });
+      if (!isValidBirthDate(args.birthDate)) return fail("تاريخ الميلاد غير صحيح");
+      const db = ctx.db<typeof schema>();
+      const existing = await db.select().from(schema.accounts).where(eq(schema.accounts.email, args.email));
+      if (existing.length > 0) return fail("هذا البريد مسجّل من قبل، جرّب تسجيل الدخول");
+      const passwordHash = await hashAccountPassword(args.password);
+      const inserted = await db
+        .insert(schema.accounts)
+        .values({ name: args.name, email: args.email, passwordHash, birthDate: args.birthDate })
+        .returning();
+      const row = inserted[0];
+      if (!row) return fail("تعذر إنشاء الحساب، حاول مرة أخرى");
+      let accountRow = row;
+      if (args.photoBase64) {
+        try {
+          const key = `account-photos/${row.id}`;
+          await ctx.blobs.put(key, b64ToBytes(args.photoBase64), {
+            contentType: args.photoMime || "image/jpeg",
+          });
+          const updated = await db
+            .update(schema.accounts)
+            .set({ photoBlobKey: key, updatedAt: new Date() })
+            .where(eq(schema.accounts.id, row.id))
+            .returning();
+          if (updated[0]) accountRow = updated[0];
+        } catch { /* الصورة اختيارية: الحساب اتعمل من غيرها */ }
+      }
+      const token = newSessionToken();
+      await db.insert(schema.sessions).values({ token, accountId: row.id });
+      ctx.invalidateQueries();
+      return { ok: true, error: "", token, account: await accountOut(ctx, accountRow) };
+    },
+  }),
+
+  loginAccount: defineAction({
+    description: "Signs in with email and password (verified against the stored PBKDF2 hash) and starts a login session.",
+    request: z.object({
+      email: z.string().trim().toLowerCase().email().max(254),
+      password: z.string().min(1).max(200),
+    }),
+    response: authResponse,
+    async handler(ctx, args): Promise<AuthResult> {
+      const fail = (error: string): AuthResult => ({ ok: false, error, token: "", account: null });
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.email, args.email));
+      const row = rows[0];
+      if (!row) return fail("لا يوجد حساب بهذا البريد، أنشئ حسابًا جديدًا أولًا");
+      const valid = await verifyAccountPassword(args.password, row.passwordHash);
+      if (!valid) return fail("كلمة المرور غير صحيحة");
+      if (isAccountSuspended(row)) return fail(suspensionMessage(row));
+      const token = newSessionToken();
+      await db.insert(schema.sessions).values({ token, accountId: row.id });
+      return { ok: true, error: "", token, account: await accountOut(ctx, row) };
+    },
+  }),
+
+  getAccount: defineAction({
+    description: "Returns the signed-in account for a session token, or account:null when the token is missing or expired.",
+    request: z.object({ token: z.string().max(200) }),
+    response: z.object({ account: accountSchema.nullable() }),
+    async handler(ctx, args): Promise<{ account: z.infer<typeof accountSchema> | null }> {
+      if (!args.token) return { account: null };
+      const db = ctx.db<typeof schema>();
+      const sess = await db.select().from(schema.sessions).where(eq(schema.sessions.token, args.token));
+      const s = sess[0];
+      if (!s) return { account: null };
+      const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.id, s.accountId));
+      const row = rows[0];
+      if (!row) return { account: null };
+      return { account: await accountOut(ctx, row) };
+    },
+  }),
+
+  updateAccount: defineAction({
+    description: "Updates the signed-in account: name, birth date, profile photo (replace or remove), and optionally the password after verifying the current one; the new password is stored PBKDF2-hashed.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      name: z.string().trim().min(1).max(100),
+      birthDate: z.string().max(10),
+      photoAction: z.enum(["keep", "replace", "remove"]).default("keep"),
+      ...photoFields,
+      currentPassword: z.string().max(200).default(""),
+      newPassword: z.string().max(200).default(""),
+    }),
+    response: authResponse,
+    async handler(ctx, args): Promise<AuthResult> {
+      const fail = (error: string): AuthResult => ({ ok: false, error, token: "", account: null });
+      const db = ctx.db<typeof schema>();
+      const sess = await db.select().from(schema.sessions).where(eq(schema.sessions.token, args.token));
+      const s = sess[0];
+      if (!s) return fail("انتهت الجلسة، سجّل الدخول مرة أخرى");
+      const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.id, s.accountId));
+      const row = rows[0];
+      if (!row) return fail("الحساب غير موجود");
+      if (!isValidBirthDate(args.birthDate)) return fail("تاريخ الميلاد غير صحيح");
+      const patch: Partial<{ name: string; birthDate: string; photoBlobKey: string | null; passwordHash: string; updatedAt: Date }> = {
+        name: args.name,
+        birthDate: args.birthDate,
+        updatedAt: new Date(),
+      };
+      if (args.newPassword) {
+        if (args.newPassword.length < 6) return fail("كلمة المرور الجديدة قصيرة، ٦ أحرف على الأقل");
+        const validCurrent = await verifyAccountPassword(args.currentPassword, row.passwordHash);
+        if (!validCurrent) return fail("كلمة المرور الحالية غير صحيحة");
+        patch.passwordHash = await hashAccountPassword(args.newPassword);
+      }
+      if (args.photoAction === "remove") {
+        patch.photoBlobKey = null;
+      } else if (args.photoAction === "replace" && args.photoBase64) {
+        const key = `account-photos/${row.id}`;
+        await ctx.blobs.put(key, b64ToBytes(args.photoBase64), {
+          contentType: args.photoMime || "image/jpeg",
+        });
+        patch.photoBlobKey = key;
+      }
+      const updated = await db
+        .update(schema.accounts)
+        .set(patch)
+        .where(eq(schema.accounts.id, row.id))
+        .returning();
+      const newRow = updated[0] ?? row;
+      ctx.invalidateQueries();
+      return { ok: true, error: "", token: args.token, account: await accountOut(ctx, newRow) };
+    },
+  }),
+
+  syncCompetition: defineAction({
+    description: "Syncs the signed-in account's weekly competition points and leaderboard visibility choice for the section «فليتنافس المتنافسون»; guests (no valid session) are ignored.",
+    request: z.object({
+      token: z.string().max(200).default(""),
+      weekKey: z.string().min(1).max(20),
+      points: z.number().int().min(0).max(1000000),
+      visible: z.boolean(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const accountId = await accountIdForToken(ctx, args.token);
+      if (accountId === schema.GUEST_ACCOUNT_ID) return { ok: true };
+      // الحساب الموقوف ما بيظهرش في لوحة المنافسة طول إيقافه
+      const meRow = await accountRowById(db, accountId);
+      if (meRow && isAccountSuspended(meRow)) return { ok: true };
+      await db
+        .insert(schema.leaderboard)
+        .values({ accountId, weekKey: args.weekKey, points: args.points, visible: args.visible ? 1 : 0, updatedAt: new Date() })
+        .onConflictDoUpdate({
+          target: schema.leaderboard.accountId,
+          set: { weekKey: args.weekKey, points: args.points, visible: args.visible ? 1 : 0, updatedAt: new Date() },
+        });
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  getLeaderboard: defineAction({
+    description: "Returns the weekly leaderboard for «فليتنافس المتنافسون»: visible accounts of the given week ordered by points with names and profile photos, plus the caller's own points and rank (rank is 0 when the caller is hidden or has no account).",
+    request: z.object({
+      token: z.string().max(200).default(""),
+      weekKey: z.string().min(1).max(20),
+    }),
+    response: z.object({
+      entries: z.array(z.object({
+        accountId: z.number(),
+        name: z.string(),
+        photoUrl: z.string(),
+        points: z.number(),
+        isMe: z.boolean(),
+      })),
+      myPoints: z.number(),
+      myRank: z.number(),
+      myVisible: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const myId = await accountIdForToken(ctx, args.token);
+      const rows = await db.select().from(schema.leaderboard).where(eq(schema.leaderboard.weekKey, args.weekKey));
+      const myBlockedL = await blockedIdsFor(db, myId);
+      const suspendedIdsL = await suspendedAccountIds(db);
+      const visibleRows = rows
+        .filter((r) => r.visible === 1)
+        .filter((r) => r.accountId === myId || (!myBlockedL.has(r.accountId) && !suspendedIdsL.has(r.accountId)))
+        .sort((a, b) => b.points - a.points || a.accountId - b.accountId);
+      const accountsById = new Map<number, AccountRow>();
+      if (visibleRows.length > 0) {
+        const accs = await db.select().from(schema.accounts);
+        for (const a of accs) accountsById.set(a.id, a);
+      }
+      const entries = await Promise.all(visibleRows.slice(0, 50).map(async (r) => {
+        const acc = accountsById.get(r.accountId);
+        return {
+          accountId: r.accountId,
+          name: acc?.name?.trim() ? acc.name.trim() : "صديق",
+          photoUrl: acc?.photoBlobKey ? await ctx.blobs.getUrl(acc.photoBlobKey) : "",
+          points: r.points,
+          isMe: r.accountId === myId,
+        };
+      }));
+      const mine = rows.find((r) => r.accountId === myId);
+      const myRank = mine && mine.visible === 1 ? visibleRows.findIndex((r) => r.accountId === myId) + 1 : 0;
+      return {
+        entries,
+        myPoints: mine ? mine.points : 0,
+        myRank,
+        myVisible: mine ? mine.visible === 1 : true,
+      };
+    },
+  }),
+
+  logoutAccount: defineAction({
+    description: "Signs out by deleting the session token.",
+    request: z.object({ token: z.string().max(200) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      if (args.token) {
+        await db.delete(schema.sessions).where(eq(schema.sessions.token, args.token));
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  exportBackup: defineAction({
+    description: "Exports the current data scope's (signed-in account, or guest when no valid token) full backup as one JSON string: favorites, mushaf bookmarks and all reading progress, and preferences/settings. Account name/email/birth date are included for identification only — never the password hash or the profile photo bytes.",
+    request: z.object({ token: z.string().max(200).default("") }),
+    response: z.object({ ok: z.boolean(), error: z.string(), backupJson: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string; backupJson: string }> {
+      const db = ctx.db<typeof schema>();
+      const accountId = await accountIdForToken(ctx, args.token);
+      const favs = await db
+        .select()
+        .from(schema.favorites)
+        .where(eq(schema.favorites.accountId, accountId))
+        .orderBy(asc(schema.favorites.id));
+      const rows = await db.select().from(schema.userData).where(eq(schema.userData.accountId, accountId));
+      const byKey = new Map(rows.map((r) => [r.key, r.value]));
+      const parseOrNull = (raw: string | undefined): unknown => {
+        if (!raw) return null;
+        try {
+          const v: unknown = JSON.parse(raw);
+          return v && typeof v === "object" && !Array.isArray(v) ? v : null;
+        } catch {
+          return null;
+        }
+      };
+      let account: { name: string; email: string; birthDate: string } | null = null;
+      if (accountId !== schema.GUEST_ACCOUNT_ID) {
+        const accs = await db.select().from(schema.accounts).where(eq(schema.accounts.id, accountId));
+        const acc = accs[0];
+        if (acc) account = { name: acc.name, email: acc.email, birthDate: acc.birthDate };
+      }
+      const backup = {
+        format: "risayl-backup",
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        account,
+        favorites: favs.map((f) => ({
+          itemKey: f.itemKey,
+          itemType: f.itemType,
+          title: f.title,
+          body: f.body,
+          meta: f.meta,
+        })),
+        prefs: parseOrNull(byKey.get("prefs")),
+        progress: parseOrNull(byKey.get("progress")),
+      };
+      return { ok: true, error: "", backupJson: JSON.stringify(backup) };
+    },
+  }),
+
+  importBackup: defineAction({
+    description: "Restores a backup file produced by exportBackup into the current data scope (signed-in account, or guest when no valid token), replacing that scope's favorites, preferences, and progress (bookmarks included) with the file's contents after validating its format and every field's limits.",
+    request: z.object({
+      token: z.string().max(200).default(""),
+      backupJson: z.string().min(1).max(400000),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string(), favoritesCount: z.number() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string; favoritesCount: number }> {
+      const fail = (error: string): { ok: boolean; error: string; favoritesCount: number } => ({ ok: false, error, favoritesCount: 0 });
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(args.backupJson);
+      } catch {
+        return fail("الملف مش سليم، اختار ملف نسخة احتياطية صحيح");
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return fail("الملف مش نسخة احتياطية من التطبيق");
+      const data = parsed as Record<string, unknown>;
+      if (data.format !== "risayl-backup" || typeof data.version !== "number") {
+        return fail("الملف ده مش نسخة احتياطية من تطبيق الرسائل الدينية");
+      }
+      const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+        !!v && typeof v === "object" && !Array.isArray(v);
+      // المفضلة: عناصر سليمة بس، بلا تكرار لنفس المفتاح، وفي حدود الحقول نفسها
+      const rawFavs = Array.isArray(data.favorites) ? data.favorites : null;
+      if (!rawFavs) return fail("الملف ناقص: مفيهوش قائمة المفضلة");
+      if (rawFavs.length > 2000) return fail("الملف فيه عناصر أكتر من الحد المسموح");
+      const seenKeys = new Set<string>();
+      const favs: { itemKey: string; itemType: string; title: string; body: string; meta: string }[] = [];
+      for (const raw of rawFavs) {
+        if (!isPlainObject(raw)) return fail("فيه عنصر مفضلة غير سليم في الملف");
+        const itemKey = raw.itemKey; const itemType = raw.itemType; const title = raw.title; const body = raw.body; const meta = raw.meta;
+        if (typeof itemKey !== "string" || itemKey.length < 1 || itemKey.length > 200) return fail("فيه عنصر مفضلة غير سليم في الملف");
+        if (typeof itemType !== "string" || itemType.length < 1 || itemType.length > 40) return fail("فيه عنصر مفضلة غير سليم في الملف");
+        if (typeof title !== "string" || title.length < 1 || title.length > 300) return fail("فيه عنصر مفضلة غير سليم في الملف");
+        if (typeof body !== "string" || body.length < 1 || body.length > 20000) return fail("فيه عنصر مفضلة غير سليم في الملف");
+        if (meta !== undefined && (typeof meta !== "string" || meta.length > 500)) return fail("فيه عنصر مفضلة غير سليم في الملف");
+        if (seenKeys.has(itemKey)) continue;
+        seenKeys.add(itemKey);
+        favs.push({ itemKey, itemType, title, body, meta: typeof meta === "string" ? meta : "" });
+      }
+      // الإعدادات والتقدم (وفيه العلامات): كائنات JSON سليمة وفي حدود أحجام الحفظ نفسها؛
+      // غيابها أو null في الملف معناه الرجوع للافتراضي (مسح بيانات النطاق الحالي منها)
+      const prefsJson = data.prefs == null ? "{}" : isPlainObject(data.prefs) ? JSON.stringify(data.prefs) : null;
+      if (prefsJson === null || prefsJson.length > 4000) return fail("قسم الإعدادات في الملف غير سليم");
+      const progressJson = data.progress == null ? "{}" : isPlainObject(data.progress) ? JSON.stringify(data.progress) : null;
+      if (progressJson === null || progressJson.length > 60000) return fail("قسم التقدم في الملف غير سليم");
+      const db = ctx.db<typeof schema>();
+      const accountId = await accountIdForToken(ctx, args.token);
+      await db.delete(schema.favorites).where(eq(schema.favorites.accountId, accountId));
+      if (favs.length > 0) {
+        await db.insert(schema.favorites).values(favs.map((f) => ({ ...f, accountId })));
+      }
+      const now = new Date();
+      await db
+        .insert(schema.userData)
+        .values({ key: "prefs", accountId, value: prefsJson, updatedAt: now })
+        .onConflictDoUpdate({ target: [schema.userData.key, schema.userData.accountId], set: { value: prefsJson, updatedAt: now } });
+      await db
+        .insert(schema.userData)
+        .values({ key: "progress", accountId, value: progressJson, updatedAt: now })
+        .onConflictDoUpdate({ target: [schema.userData.key, schema.userData.accountId], set: { value: progressJson, updatedAt: now } });
+      ctx.invalidateQueries();
+      return { ok: true, error: "", favoritesCount: favs.length };
+    },
+  }),
+
+  getPublishStatus: defineAction({
+    description: "Returns the public Android-publishing status of «سيهدين» for the in-app Publishing Center: the public URL and Android package name, the signing-certificate fingerprint, whether real-email delivery is configured on the server (never the API key itself), the public VAPID key for Web Push subscriptions, and how many push subscriptions are stored.",
+    request: z.object({}),
+    response: z.object({
+      publicUrl: z.string(),
+      packageName: z.string(),
+      sha256Fingerprint: z.string(),
+      emailConfigured: z.boolean(),
+      emailFrom: z.string(),
+      vapidPublicKey: z.string(),
+      pushSubscriptions: z.number(),
+    }),
+    async handler(ctx) {
+      const db = ctx.db<typeof schema>();
+      const cfg = await publishConfigValues(db);
+      const subs = await db.select().from(schema.pushSubscriptions);
+      return {
+        publicUrl: cfg.publicUrl,
+        packageName: cfg.packageName,
+        sha256Fingerprint: cfg.sha256Fingerprint,
+        emailConfigured: cfg.emailFrom !== "" && cfg.emailApiKey !== "",
+        emailFrom: cfg.emailFrom,
+        vapidPublicKey: cfg.vapidPublicKey,
+        pushSubscriptions: subs.length,
+      };
+    },
+  }),
+
+  savePublishConfig: defineAction({
+    description: "Admin-only: saves the Android-publishing configuration (public URL, package name, signing fingerprint, email sender, VAPID public key, and optionally the email provider API key). The API key is stored server-side only and is never returned to any client; an empty emailApiKey keeps the previously saved key unless clearEmailKey is set.",
+    request: z.object({
+      adminToken: z.string().min(1).max(200),
+      publicUrl: z.string().trim().max(500).default(""),
+      packageName: z.string().trim().max(120).default("com.sayahdin.app"),
+      sha256Fingerprint: z.string().trim().max(200).default(""),
+      emailFrom: z.string().trim().max(254).default(""),
+      emailApiKey: z.string().trim().max(500).default(""),
+      clearEmailKey: z.boolean().default(false),
+      vapidPublicKey: z.string().trim().max(500).default(""),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string(), emailConfigured: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string; emailConfigured: boolean }> {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      if (args.publicUrl && !/^https:\/\/.+/i.test(args.publicUrl)) {
+        return { ok: false, error: "الرابط العام لازم يبدأ بـ https://", emailConfigured: false };
+      }
+      if (args.packageName && !/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/i.test(args.packageName)) {
+        return { ok: false, error: "اسم الحزمة شكله مش سليم — مثال: com.sayahdin.app", emailConfigured: false };
+      }
+      if (args.emailFrom && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(args.emailFrom)) {
+        return { ok: false, error: "بريد «من» شكله مش سليم — اكتبه بصيغة name@example.com", emailConfigured: false };
+      }
+      const prev = await publishConfigValues(db);
+      const emailApiKey = args.clearEmailKey ? "" : args.emailApiKey !== "" ? args.emailApiKey : prev.emailApiKey;
+      const values = {
+        id: 1,
+        publicUrl: args.publicUrl,
+        packageName: args.packageName || PUBLISH_DEFAULTS.packageName,
+        sha256Fingerprint: args.sha256Fingerprint,
+        emailFrom: args.emailFrom,
+        emailApiKey,
+        vapidPublicKey: args.vapidPublicKey,
+        updatedAt: new Date(),
+      };
+      await db
+        .insert(schema.publishConfig)
+        .values(values)
+        .onConflictDoUpdate({
+          target: schema.publishConfig.id,
+          set: {
+            publicUrl: values.publicUrl,
+            packageName: values.packageName,
+            sha256Fingerprint: values.sha256Fingerprint,
+            emailFrom: values.emailFrom,
+            emailApiKey: values.emailApiKey,
+            vapidPublicKey: values.vapidPublicKey,
+            updatedAt: values.updatedAt,
+          },
+        });
+      ctx.invalidateQueries();
+      return { ok: true, error: "", emailConfigured: values.emailFrom !== "" && values.emailApiKey !== "" };
+    },
+  }),
+
+  sendTestEmail: defineAction({
+    description: "Admin-only: sends a real test email through the configured email provider (Resend) so the owner can verify the publishing email setup end to end before relying on it for password-recovery codes.",
+    request: z.object({
+      adminToken: z.string().min(1).max(200),
+      to: z.string().trim().toLowerCase().email().max(254),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      const cfg = await publishConfigValues(db);
+      if (!cfg.emailFrom || !cfg.emailApiKey) {
+        return { ok: false, error: "خدمة الإيميل لسه مش مهيّأة: احفظ بريد «من» ومفتاح API الأول" };
+      }
+      const sent = await sendEmailViaProvider(
+        cfg,
+        args.to,
+        "سيهدين — إيميل تجريبي ✉️",
+        "أهلًا بيك في «سيهدين» 🌿\n\nده إيميل تجريبي من إعدادات النشر عشان تتأكد إن خدمة الإيميل الحقيقي شغالة.\nمن دلوقتي أكواد استعادة كلمة المرور هتوصل للمستخدمين على بريدهم بنفس الطريقة.\n\n— فريق سيهدين",
+      );
+      return sent
+        ? { ok: true, error: "" }
+        : { ok: false, error: "المزوّد ما أكّدش الإرسال — راجع بريد «من» (لازم يكون موثّقًا عند المزوّد) والمفتاح، وحاول مرة أخرى" };
+    },
+  }),
+
+  registerPushSubscription: defineAction({
+    description: "Stores a Web Push subscription (endpoint + encryption keys) for the caller's device so the notification server can reach it with adhan and reminder pushes while the app is closed, once the owner connects the VAPID private key at publish time. The subscription is linked to the signed-in account when a session token is given, otherwise to the guest scope.",
+    request: z.object({
+      token: z.string().max(200).default(""),
+      endpoint: z.string().trim().min(1).max(2000),
+      p256dh: z.string().max(500).default(""),
+      auth: z.string().max(500).default(""),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
+      const db = ctx.db<typeof schema>();
+      const accountId = await accountIdForToken(ctx, args.token);
+      await db
+        .insert(schema.pushSubscriptions)
+        .values({ accountId, endpoint: args.endpoint, p256dh: args.p256dh, auth: args.auth, createdAt: new Date() })
+        .onConflictDoUpdate({
+          target: schema.pushSubscriptions.endpoint,
+          set: { accountId, p256dh: args.p256dh, auth: args.auth },
+        });
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  unregisterPushSubscription: defineAction({
+    description: "Removes a previously stored Web Push subscription by its endpoint, e.g. when the user turns closed-app notifications off on this device.",
+    request: z.object({ endpoint: z.string().trim().min(1).max(2000) }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.endpoint, args.endpoint));
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  requestPasswordReset: defineAction({
+    description: "Starts the «نسيت كلمة المرور» flow: verifies the account's email and registered birth date, then issues a 6-digit reset code (only its PBKDF2 hash is stored, expiring in 30 minutes). When the owner has configured the real email service in the publishing settings, the code is emailed to the account's address and the response carries sentByEmail:true with an empty code; otherwise the code is returned so the app can show it on screen as before.",
+    request: z.object({
+      email: z.string().trim().toLowerCase().email().max(254),
+      birthDate: z.string().max(10),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string(), code: z.string(), sentByEmail: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string; code: string; sentByEmail: boolean }> {
+      const fail = (error: string): { ok: boolean; error: string; code: string; sentByEmail: boolean } => ({ ok: false, error, code: "", sentByEmail: false });
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.email, args.email));
+      const row = rows[0];
+      if (!row) return fail("لا يوجد حساب بهذا البريد، أنشئ حسابًا جديدًا أولًا");
+      if (!isValidBirthDate(args.birthDate) || row.birthDate !== args.birthDate) {
+        return fail("تاريخ الميلاد غير مطابق للمسجّل في الحساب");
+      }
+      const codeNum = crypto.getRandomValues(new Uint32Array(1))[0] ?? 0;
+      const code = String(100000 + (codeNum % 900000));
+      const codeHash = await hashAccountPassword(code);
+      const now = new Date();
+      await db
+        .insert(schema.passwordResets)
+        .values({ accountId: row.id, codeHash, expiresAt: new Date(now.getTime() + 30 * 60 * 1000), attempts: 0, createdAt: now })
+        .onConflictDoUpdate({
+          target: schema.passwordResets.accountId,
+          set: { codeHash, expiresAt: new Date(now.getTime() + 30 * 60 * 1000), attempts: 0, createdAt: now },
+        });
+      // الإيميل الحقيقي (خطوة الـAPK): لو المالك هيّأ خدمة الإيميل في إعدادات
+      // النشر، الكود بيتبعت على بريد الحساب نفسه ومش بيرجع للعميل خالص؛ ولو
+      // الخدمة مش مهيّأة أو الإرسال فشل، الكود بيرجع وبيظهر على الشاشة زي ما كان.
+      const cfg = await publishConfigValues(db);
+      let sentByEmail = false;
+      if (cfg.emailFrom !== "" && cfg.emailApiKey !== "") {
+        sentByEmail = await sendEmailViaProvider(
+          cfg,
+          row.email,
+          "سيهدين — كود استعادة كلمة المرور 🔐",
+          `أهلًا بيك في «سيهدين» 🌿\n\nكود استعادة كلمة المرور بتاعك هو: ${code}\n\nالكود صالح ٣٠ دقيقة وبيتلغي بعد أول استخدام. لو ما طلبتش الاستعادة دي، تجاهل الرسالة دي وحسابك زي ما هو.\n\n— فريق سيهدين`,
+        );
+      }
+      return { ok: true, error: "", code: sentByEmail ? "" : code, sentByEmail };
+    },
+  }),
+
+  resetPassword: defineAction({
+    description: "Completes «نسيت كلمة المرور»: verifies the 6-digit reset code for the account (single use, 30-minute expiry, at most 5 wrong attempts), sets the new PBKDF2-hashed password, ends all the account's other sessions, and signs the user in with a fresh session.",
+    request: z.object({
+      email: z.string().trim().toLowerCase().email().max(254),
+      code: z.string().trim().min(1).max(10),
+      newPassword: z.string().min(6).max(200),
+    }),
+    response: authResponse,
+    async handler(ctx, args): Promise<AuthResult> {
+      const fail = (error: string): AuthResult => ({ ok: false, error, token: "", account: null });
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.email, args.email));
+      const row = rows[0];
+      if (!row) return fail("لا يوجد حساب بهذا البريد");
+      const resets = await db.select().from(schema.passwordResets).where(eq(schema.passwordResets.accountId, row.id));
+      const reset = resets[0];
+      if (!reset) return fail("مفيش طلب استعادة شغّال للحساب ده، اطلب كود جديد");
+      if (reset.expiresAt.getTime() <= Date.now() || reset.attempts >= 5) {
+        await db.delete(schema.passwordResets).where(eq(schema.passwordResets.accountId, row.id));
+        return fail("الكود انتهت صلاحيته، اطلب كود جديد");
+      }
+      const valid = await verifyAccountPassword(args.code, reset.codeHash);
+      if (!valid) {
+        await db
+          .update(schema.passwordResets)
+          .set({ attempts: reset.attempts + 1 })
+          .where(eq(schema.passwordResets.accountId, row.id));
+        return fail("الكود غير صحيح، راجعه وحاول مرة أخرى");
+      }
+      const passwordHash = await hashAccountPassword(args.newPassword);
+      const updated = await db
+        .update(schema.accounts)
+        .set({ passwordHash, updatedAt: new Date() })
+        .where(eq(schema.accounts.id, row.id))
+        .returning();
+      await db.delete(schema.passwordResets).where(eq(schema.passwordResets.accountId, row.id));
+      await db.delete(schema.sessions).where(eq(schema.sessions.accountId, row.id));
+      const token = newSessionToken();
+      await db.insert(schema.sessions).values({ token, accountId: row.id });
+      ctx.invalidateQueries();
+      return { ok: true, error: "", token, account: await accountOut(ctx, updated[0] ?? row) };
+    },
+  }),
+
+  deleteAccount: defineAction({
+    description: "Permanently deletes the signed-in account after verifying its current password: the account row, all its sessions, its favorites, preferences and progress, its leaderboard row, its «اترك بصمة» items and reactions, and its «اسأل منار» questions are all removed. Shared admin content is untouched.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      password: z.string().min(1).max(200),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
+      const fail = (error: string): { ok: boolean; error: string } => ({ ok: false, error });
+      const db = ctx.db<typeof schema>();
+      const sess = await db.select().from(schema.sessions).where(eq(schema.sessions.token, args.token));
+      const s = sess[0];
+      if (!s) return fail("انتهت الجلسة، سجّل الدخول مرة أخرى");
+      const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.id, s.accountId));
+      const row = rows[0];
+      if (!row) return fail("الحساب غير موجود");
+      const valid = await verifyAccountPassword(args.password, row.passwordHash);
+      if (!valid) return fail("كلمة المرور غير صحيحة، الحساب لم يُحذف");
+      const accountId = row.id;
+      // بصمات المستخدم: تفاعلات الناس على بصماته الأول، ثم تفاعلاته هو، ثم البصمات نفسها
+      const myFootprints = await db.select().from(schema.footprints).where(eq(schema.footprints.accountId, accountId));
+      for (const f of myFootprints) {
+        await db.delete(schema.footprintReactions).where(eq(schema.footprintReactions.itemId, f.id));
+      }
+      await db.delete(schema.footprintReactions).where(eq(schema.footprintReactions.accountId, accountId));
+      await db.delete(schema.footprints).where(eq(schema.footprints.accountId, accountId));
+      await db.delete(schema.manarQuestions).where(eq(schema.manarQuestions.accountId, accountId));
+      await db.delete(schema.favorites).where(eq(schema.favorites.accountId, accountId));
+      await db.delete(schema.userData).where(eq(schema.userData.accountId, accountId));
+      await db.delete(schema.leaderboard).where(eq(schema.leaderboard.accountId, accountId));
+      await db.delete(schema.passwordResets).where(eq(schema.passwordResets.accountId, accountId));
+      await db.delete(schema.reports).where(eq(schema.reports.reporterAccountId, accountId));
+      await db.delete(schema.reports).where(eq(schema.reports.targetAccountId, accountId));
+      await db.delete(schema.blocks).where(eq(schema.blocks.blockerAccountId, accountId));
+      await db.delete(schema.blocks).where(eq(schema.blocks.blockedAccountId, accountId));
+      await db.delete(schema.appNotifications).where(eq(schema.appNotifications.accountId, accountId));
+      await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.accountId, accountId));
+      await db.delete(schema.sessions).where(eq(schema.sessions.accountId, accountId));
+      await db.delete(schema.accounts).where(eq(schema.accounts.id, accountId));
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  submitFootprint: defineAction({
+    description: "Submits a signed-in user's «اترك بصمة» item (kind word, dua for others, a suggested benefit — hadith/dua/story — or an ongoing charity: a gifted khatma or tasbihat with an intention name), with an optional attached photo stored as a blob. Normally it is stored as pending and only becomes public after admin approval — unless the owner enabled «نشر البصمات من غير موافقة» in the admin content (footprintAutoPublish), in which case it is published immediately and the response carries published:true.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      kind: z.enum(["word", "dua", "benefit-hadith", "benefit-dua", "benefit-story", "sadaqa-khatma", "sadaqa-tasbih"]),
+      body: z.string().trim().min(1).max(2000),
+      extra: z.string().trim().max(300).default(""),
+      ...photoFields,
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string(), published: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string; published: boolean }> {
+      const db = ctx.db<typeof schema>();
+      const accountId = await accountIdForToken(ctx, args.token);
+      if (accountId === schema.GUEST_ACCOUNT_ID) return { ok: false, error: "سجّل الدخول الأول عشان تسيب بصمتك", published: false };
+      const susp = await suspendedErrorForToken(ctx, args.token);
+      if (susp) return { ok: false, error: susp, published: false };
+      // مفتاح «نشر البصمات من غير موافقة الأدمن» من محتوى الإدارة: لو مفعّل،
+      // البصمة بتتنشر فورًا بحالة approved من غير ما تستنى مراجعة الإدارة
+      let autoPublish = false;
+      try {
+        const parsed: unknown = JSON.parse(await readAdminJsonRaw(db));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          autoPublish = (parsed as Record<string, unknown>).footprintAutoPublish === true;
+        }
+      } catch { /* محتوى إدارة غير سليم: النشر بالمراجعة زي ما هو */ }
+      const inserted = await db.insert(schema.footprints).values({
+        accountId,
+        kind: args.kind,
+        body: args.body,
+        extra: args.extra,
+        status: autoPublish ? "approved" : "pending",
+      }).returning();
+      const row = inserted[0];
+      if (row && args.photoBase64) {
+        try {
+          const key = `footprint-photos/${row.id}`;
+          await ctx.blobs.put(key, b64ToBytes(args.photoBase64), {
+            contentType: args.photoMime || "image/jpeg",
+          });
+          await db
+            .update(schema.footprints)
+            .set({ photoBlobKey: key, updatedAt: new Date() })
+            .where(eq(schema.footprints.id, row.id));
+        } catch { /* الصورة اختيارية: البصمة اتبعتت من غيرها */ }
+      }
+      ctx.invalidateQueries();
+      return { ok: true, error: "", published: autoPublish };
+    },
+  }),
+
+  getFootprints: defineAction({
+    description: "Returns the «اترك بصمة» public feed (admin-approved items only, newest first, with author name/photo, reaction counts, and whether the caller reacted) plus the caller's own items in every status for their «بصمتي» page.",
+    request: z.object({ token: z.string().max(200).default("") }),
+    response: z.object({
+      items: z.array(z.object({
+        id: z.number(),
+        kind: z.string(),
+        body: z.string(),
+        extra: z.string(),
+        photoUrl: z.string(),
+        authorId: z.number(),
+        authorName: z.string(),
+        authorPhotoUrl: z.string(),
+        mine: z.boolean(),
+        reactions: z.number(),
+        reacted: z.boolean(),
+        createdAt: z.string(),
+      })),
+      mine: z.array(z.object({
+        id: z.number(),
+        kind: z.string(),
+        body: z.string(),
+        extra: z.string(),
+        photoUrl: z.string(),
+        status: z.string(),
+        reactions: z.number(),
+        createdAt: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const myId = await accountIdForToken(ctx, args.token);
+      const all = await db.select().from(schema.footprints).orderBy(asc(schema.footprints.id));
+      const reactions = await db.select().from(schema.footprintReactions);
+      const counts = new Map<number, number>();
+      const myReacted = new Set<number>();
+      for (const r of reactions) {
+        counts.set(r.itemId, (counts.get(r.itemId) ?? 0) + 1);
+        if (r.accountId === myId) myReacted.add(r.itemId);
+      }
+      const accountsById = new Map<number, AccountRow>();
+      if (all.length > 0) {
+        const accs = await db.select().from(schema.accounts);
+        for (const a of accs) accountsById.set(a.id, a);
+      }
+      // الحظر والإيقاف: اللي حظرته ما تشوفش بصماته، والموقوف محتواه مخفي عن الناس طول إيقافه
+      const myBlocked = await blockedIdsFor(db, myId);
+      const suspendedIds = await suspendedAccountIds(db);
+      const approved = all
+        .filter((f) => f.status === "approved")
+        .filter((f) => f.accountId === myId || (!myBlocked.has(f.accountId) && !suspendedIds.has(f.accountId)))
+        .reverse();
+      const items = await Promise.all(approved.slice(0, 100).map(async (f) => {
+        const acc = accountsById.get(f.accountId);
+        return {
+          id: f.id,
+          kind: f.kind,
+          body: f.body,
+          extra: f.extra,
+          photoUrl: f.photoBlobKey ? await ctx.blobs.getUrl(f.photoBlobKey) : "",
+          authorId: f.accountId,
+          authorName: acc?.name?.trim() ? acc.name.trim() : "صديق",
+          authorPhotoUrl: acc?.photoBlobKey ? await ctx.blobs.getUrl(acc.photoBlobKey) : "",
+          mine: f.accountId === myId,
+          reactions: counts.get(f.id) ?? 0,
+          reacted: myReacted.has(f.id),
+          createdAt: f.createdAt.toISOString(),
+        };
+      }));
+      const mine = myId === schema.GUEST_ACCOUNT_ID ? [] : await Promise.all(all
+        .filter((f) => f.accountId === myId)
+        .reverse()
+        .slice(0, 100)
+        .map(async (f) => ({
+          id: f.id,
+          kind: f.kind,
+          body: f.body,
+          extra: f.extra,
+          photoUrl: f.photoBlobKey ? await ctx.blobs.getUrl(f.photoBlobKey) : "",
+          status: f.status,
+          reactions: counts.get(f.id) ?? 0,
+          createdAt: f.createdAt.toISOString(),
+        })));
+      return { items, mine };
+    },
+  }),
+
+  reactFootprint: defineAction({
+    description: "Toggles the signed-in account's reaction on an approved «اترك بصمة» item («جزاك الله خيرًا» on words and benefits, «آمين» on duas and ongoing charities); guests are rejected with an error message.",
+    request: z.object({
+      token: z.string().max(200).default(""),
+      itemId: z.number().int().min(1),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string(), reacted: z.boolean(), count: z.number() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string; reacted: boolean; count: number }> {
+      const db = ctx.db<typeof schema>();
+      const accountId = await accountIdForToken(ctx, args.token);
+      if (accountId === schema.GUEST_ACCOUNT_ID) return { ok: false, error: "سجّل الدخول الأول عشان تتفاعل", reacted: false, count: 0 };
+      const susp = await suspendedErrorForToken(ctx, args.token);
+      if (susp) return { ok: false, error: susp, reacted: false, count: 0 };
+      const items = await db.select().from(schema.footprints).where(eq(schema.footprints.id, args.itemId));
+      const item = items[0];
+      if (!item || item.status !== "approved") return { ok: false, error: "البصمة دي مش موجودة", reacted: false, count: 0 };
+      if (await hasBlockBetween(db, accountId, item.accountId)) return { ok: false, error: "مش متاح التفاعل مع البصمة دي", reacted: false, count: 0 };
+      const scope = and(
+        eq(schema.footprintReactions.itemId, args.itemId),
+        eq(schema.footprintReactions.accountId, accountId),
+      );
+      const existing = await db.select().from(schema.footprintReactions).where(scope);
+      let reacted: boolean;
+      if (existing.length > 0) {
+        await db.delete(schema.footprintReactions).where(scope);
+        reacted = false;
+      } else {
+        await db.insert(schema.footprintReactions).values({ itemId: args.itemId, accountId });
+        reacted = true;
+      }
+      const all = await db.select().from(schema.footprintReactions).where(eq(schema.footprintReactions.itemId, args.itemId));
+      ctx.invalidateQueries();
+      return { ok: true, error: "", reacted, count: all.length };
+    },
+  }),
+
+  getFootprintsForReview: defineAction({
+    description: "Returns every «اترك بصمة» item for the admin review queue: pending items first, then approved, then rejected, each with its author's name and photo. Admin-only: requires a valid admin session token.",
+    request: z.object({ adminToken: z.string().max(200).default("") }),
+    response: z.object({
+      items: z.array(z.object({
+        id: z.number(),
+        kind: z.string(),
+        body: z.string(),
+        extra: z.string(),
+        photoUrl: z.string(),
+        status: z.string(),
+        authorName: z.string(),
+        authorPhotoUrl: z.string(),
+        reactions: z.number(),
+        createdAt: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      const all = await db.select().from(schema.footprints).orderBy(asc(schema.footprints.id));
+      const reactions = await db.select().from(schema.footprintReactions);
+      const counts = new Map<number, number>();
+      for (const r of reactions) counts.set(r.itemId, (counts.get(r.itemId) ?? 0) + 1);
+      const accountsById = new Map<number, AccountRow>();
+      if (all.length > 0) {
+        const accs = await db.select().from(schema.accounts);
+        for (const a of accs) accountsById.set(a.id, a);
+      }
+      const rank = (s: string) => (s === "pending" ? 0 : s === "approved" ? 1 : 2);
+      const sorted = [...all].sort((a, b) => rank(a.status) - rank(b.status) || b.id - a.id);
+      const items = await Promise.all(sorted.slice(0, 200).map(async (f) => {
+        const acc = accountsById.get(f.accountId);
+        return {
+          id: f.id,
+          kind: f.kind,
+          body: f.body,
+          extra: f.extra,
+          photoUrl: f.photoBlobKey ? await ctx.blobs.getUrl(f.photoBlobKey) : "",
+          status: f.status,
+          authorName: acc?.name?.trim() ? acc.name.trim() : "صديق",
+          authorPhotoUrl: acc?.photoBlobKey ? await ctx.blobs.getUrl(acc.photoBlobKey) : "",
+          reactions: counts.get(f.id) ?? 0,
+          createdAt: f.createdAt.toISOString(),
+        };
+      }));
+      return { items };
+    },
+  }),
+
+  submitManarQuestion: defineAction({
+    description: "Submits a signed-in user's question to «اسأل منار» inside the «منار» section. It is stored as pending; the admin answers it either privately (only the asker sees the answer) or publishes the reviewed Q&A for everyone.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      question: z.string().trim().min(1).max(2000),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
+      const db = ctx.db<typeof schema>();
+      const accountId = await accountIdForToken(ctx, args.token);
+      if (accountId === schema.GUEST_ACCOUNT_ID) return { ok: false, error: "سجّل الدخول الأول عشان تبعت سؤالك لمنار" };
+      const susp = await suspendedErrorForToken(ctx, args.token);
+      if (susp) return { ok: false, error: susp };
+      await db.insert(schema.manarQuestions).values({ accountId, question: args.question, status: "pending" });
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  getManarQuestions: defineAction({
+    description: "Returns «اسأل منار» data: the public feed of admin-published answered questions (newest first, with asker name/photo) plus the caller's own questions in every status with the admin's answers.",
+    request: z.object({ token: z.string().max(200).default("") }),
+    response: z.object({
+      items: z.array(z.object({
+        id: z.number(),
+        question: z.string(),
+        answer: z.string(),
+        authorId: z.number(),
+        authorName: z.string(),
+        authorPhotoUrl: z.string(),
+        mine: z.boolean(),
+        createdAt: z.string(),
+      })),
+      mine: z.array(z.object({
+        id: z.number(),
+        question: z.string(),
+        answer: z.string(),
+        published: z.boolean(),
+        status: z.string(),
+        createdAt: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const myId = await accountIdForToken(ctx, args.token);
+      const all = await db.select().from(schema.manarQuestions).orderBy(asc(schema.manarQuestions.id));
+      const accountsById = new Map<number, AccountRow>();
+      if (all.length > 0) {
+        const accs = await db.select().from(schema.accounts);
+        for (const a of accs) accountsById.set(a.id, a);
+      }
+      const myBlockedQ = await blockedIdsFor(db, myId);
+      const suspendedIdsQ = await suspendedAccountIds(db);
+      const published = all
+        .filter((q) => q.status === "answered" && q.published === 1)
+        .filter((q) => q.accountId === myId || (!myBlockedQ.has(q.accountId) && !suspendedIdsQ.has(q.accountId)))
+        .reverse();
+      const items = await Promise.all(published.slice(0, 100).map(async (q) => {
+        const acc = accountsById.get(q.accountId);
+        return {
+          id: q.id,
+          question: q.question,
+          answer: q.answer,
+          authorId: q.accountId,
+          authorName: acc?.name?.trim() ? acc.name.trim() : "صديق",
+          authorPhotoUrl: acc?.photoBlobKey ? await ctx.blobs.getUrl(acc.photoBlobKey) : "",
+          mine: q.accountId === myId,
+          createdAt: q.createdAt.toISOString(),
+        };
+      }));
+      const mine = myId === schema.GUEST_ACCOUNT_ID ? [] : all
+        .filter((q) => q.accountId === myId)
+        .reverse()
+        .slice(0, 100)
+        .map((q) => ({
+          id: q.id,
+          question: q.question,
+          answer: q.answer,
+          published: q.published === 1,
+          status: q.status,
+          createdAt: q.createdAt.toISOString(),
+        }));
+      return { items, mine };
+    },
+  }),
+
+  getManarQuestionsForReview: defineAction({
+    description: "Returns every «اسأل منار» question for the admin review queue in the «أسئلة منار» admin folder: pending first, then answered, then rejected, each with its asker's name and photo. Admin-only: requires a valid admin session token.",
+    request: z.object({ adminToken: z.string().max(200).default("") }),
+    response: z.object({
+      items: z.array(z.object({
+        id: z.number(),
+        question: z.string(),
+        answer: z.string(),
+        published: z.boolean(),
+        status: z.string(),
+        authorName: z.string(),
+        authorPhotoUrl: z.string(),
+        createdAt: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      const all = await db.select().from(schema.manarQuestions).orderBy(asc(schema.manarQuestions.id));
+      const accountsById = new Map<number, AccountRow>();
+      if (all.length > 0) {
+        const accs = await db.select().from(schema.accounts);
+        for (const a of accs) accountsById.set(a.id, a);
+      }
+      const rank = (s: string) => (s === "pending" ? 0 : s === "answered" ? 1 : 2);
+      const sorted = [...all].sort((a, b) => rank(a.status) - rank(b.status) || b.id - a.id);
+      const items = await Promise.all(sorted.slice(0, 200).map(async (q) => {
+        const acc = accountsById.get(q.accountId);
+        return {
+          id: q.id,
+          question: q.question,
+          answer: q.answer,
+          published: q.published === 1,
+          status: q.status,
+          authorName: acc?.name?.trim() ? acc.name.trim() : "صديق",
+          authorPhotoUrl: acc?.photoBlobKey ? await ctx.blobs.getUrl(acc.photoBlobKey) : "",
+          createdAt: q.createdAt.toISOString(),
+        };
+      }));
+      return { items };
+    },
+  }),
+
+  answerManarQuestion: defineAction({
+    description: "Admin-answers a «اسأل منار» question from the review queue: saves the answer and either publishes the Q&A for everyone (publish:true) or keeps the answer private to the asker (publish:false); decision «rejected» hides the question from the public and «delete» removes it entirely.",
+    request: z.object({
+      adminToken: z.string().max(200).default(""),
+      itemId: z.number().int().min(1),
+      decision: z.enum(["answer", "rejected", "delete"]),
+      answer: z.string().trim().max(4000).default(""),
+      publish: z.boolean().default(false),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      if (args.decision === "delete") {
+        await db.delete(schema.manarQuestions).where(eq(schema.manarQuestions.id, args.itemId));
+        ctx.invalidateQueries();
+        return { ok: true, error: "" };
+      }
+      if (args.decision === "rejected") {
+        await db
+          .update(schema.manarQuestions)
+          .set({ status: "rejected", updatedAt: new Date() })
+          .where(eq(schema.manarQuestions.id, args.itemId));
+        ctx.invalidateQueries();
+        return { ok: true, error: "" };
+      }
+      if (!args.answer) return { ok: false, error: "اكتب الرد أولًا" };
+      const qRows = await db.select().from(schema.manarQuestions).where(eq(schema.manarQuestions.id, args.itemId));
+      const qRow = qRows[0];
+      await db
+        .update(schema.manarQuestions)
+        .set({ answer: args.answer, status: "answered", published: args.publish ? 1 : 0, updatedAt: new Date() })
+        .where(eq(schema.manarQuestions.id, args.itemId));
+      // إشعار جوه التطبيق للسائل إن سؤاله اتجاوب (منشور للناس أو رد خاص)
+      if (qRow) {
+        const snippet = qRow.question.length > 80 ? `${qRow.question.slice(0, 80)}…` : qRow.question;
+        await createAppNotification(db, {
+          accountId: qRow.accountId,
+          kind: "manar_answered",
+          title: "منار ردّت على سؤالك 🗼",
+          body: args.publish
+            ? `سؤالك اتجاوب واتنشر سؤالًا وجوابًا لكل الناس في «اسأل منار»: «${snippet}»`
+            : `سؤالك اتجاوب برد خاص ليك — هتلاقيه في «أسئلتي» جوه «اسأل منار»: «${snippet}»`,
+          refType: "manar",
+          refId: qRow.id,
+        });
+      }
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  moderateFootprint: defineAction({
+    description: "Approves, rejects, or deletes a «اترك بصمة» item from the admin review queue; only approved items ever appear in the public feed. Admin-only: requires a valid admin session token.",
+    request: z.object({
+      adminToken: z.string().max(200).default(""),
+      itemId: z.number().int().min(1),
+      decision: z.enum(["approved", "rejected", "delete"]),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      const targetRows = await db.select().from(schema.footprints).where(eq(schema.footprints.id, args.itemId));
+      const target = targetRows[0];
+      if (args.decision === "delete") {
+        await db.delete(schema.footprintReactions).where(eq(schema.footprintReactions.itemId, args.itemId));
+        await db.delete(schema.footprints).where(eq(schema.footprints.id, args.itemId));
+      } else {
+        await db
+          .update(schema.footprints)
+          .set({ status: args.decision, updatedAt: new Date() })
+          .where(eq(schema.footprints.id, args.itemId));
+        // إشعار جوه التطبيق لصاحب البصمة بنتيجة المراجعة (قبول أو رفض)
+        if (target && target.status !== args.decision) {
+          const snippet = target.body.length > 80 ? `${target.body.slice(0, 80)}…` : target.body;
+          if (args.decision === "approved") {
+            await createAppNotification(db, {
+              accountId: target.accountId,
+              kind: "footprint_approved",
+              title: "اتقبلت بصمتك واتنشرت 🌱",
+              body: `بصمتك بقت ظاهرة للناس في قسم «اترك بصمة»: «${snippet}»`,
+              refType: "footprint",
+              refId: target.id,
+            });
+          } else {
+            await createAppNotification(db, {
+              accountId: target.accountId,
+              kind: "footprint_rejected",
+              title: "بصمتك ما اتنشرتش المرة دي",
+              body: `الإدارة راجعت بصمتك وقررت ما تنشرهاش: «${snippet}». تقدر تتابع حالتها من «بصمتي» في ملفك.`,
+              refType: "footprint",
+              refId: target.id,
+            });
+          }
+        }
+      }
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  // ---------- الأمان الاجتماعي: إبلاغ وحظر وإشعارات وإيقاف ----------
+  reportContent: defineAction({
+    description: "Reports social content (a «اترك بصمة» item, a published «اسأل منار» Q&A, or an account itself) to the admin review queue. Signed-in users only; the reporter stays anonymous to the reported user.",
+    request: z.object({
+      token: z.string().min(1).max(200),
+      targetType: z.enum(["footprint", "manar", "account"]),
+      targetId: z.number().int().min(1),
+      reason: z.string().trim().min(1).max(100),
+      details: z.string().trim().max(1000).default(""),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
+      const db = ctx.db<typeof schema>();
+      const reporterId = await accountIdForToken(ctx, args.token);
+      if (reporterId === schema.GUEST_ACCOUNT_ID) return { ok: false, error: "سجّل الدخول الأول عشان تبلّغ" };
+      let targetAccountId = 0;
+      let snippetOk = false;
+      if (args.targetType === "footprint") {
+        const rows = await db.select().from(schema.footprints).where(eq(schema.footprints.id, args.targetId));
+        const row = rows[0];
+        if (!row) return { ok: false, error: "المحتوى ده مش موجود" };
+        targetAccountId = row.accountId;
+        snippetOk = true;
+      } else if (args.targetType === "manar") {
+        const rows = await db.select().from(schema.manarQuestions).where(eq(schema.manarQuestions.id, args.targetId));
+        const row = rows[0];
+        if (!row) return { ok: false, error: "المحتوى ده مش موجود" };
+        targetAccountId = row.accountId;
+        snippetOk = true;
+      } else {
+        const row = await accountRowById(db, args.targetId);
+        if (!row) return { ok: false, error: "الحساب ده مش موجود" };
+        targetAccountId = row.id;
+        snippetOk = true;
+      }
+      if (!snippetOk || !targetAccountId) return { ok: false, error: "تعذّر إرسال البلاغ" };
+      if (targetAccountId === reporterId) return { ok: false, error: "مش هينفع تبلّغ عن محتواك انت" };
+      // بلاغ مكرر لسه قيد المراجعة من نفس الشخص عن نفس العنصر: ما يتسجلش تاني
+      const existing = await db.select().from(schema.reports);
+      const dup = existing.some(
+        (r) => r.reporterAccountId === reporterId && r.targetType === args.targetType && r.targetId === args.targetId && r.status === "pending",
+      );
+      if (dup) return { ok: false, error: "انت بلّغت عن المحتوى ده قبل كده وبلاغك لسه قيد مراجعة الإدارة" };
+      await db.insert(schema.reports).values({
+        reporterAccountId: reporterId,
+        targetType: args.targetType,
+        targetId: args.targetId,
+        targetAccountId,
+        reason: args.reason,
+        details: args.details,
+        status: "pending",
+      });
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  blockUser: defineAction({
+    description: "Blocks another account for the signed-in caller: the blocked account's footprints, published Manar Q&As, and leaderboard entry disappear for the caller, and neither side can react to the other's footprints.",
+    request: z.object({ token: z.string().min(1).max(200), targetAccountId: z.number().int().min(1) }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
+      const db = ctx.db<typeof schema>();
+      const myId = await accountIdForToken(ctx, args.token);
+      if (myId === schema.GUEST_ACCOUNT_ID) return { ok: false, error: "سجّل الدخول الأول عشان تحظر" };
+      if (args.targetAccountId === myId) return { ok: false, error: "مش هينفع تحظر نفسك" };
+      const target = await accountRowById(db, args.targetAccountId);
+      if (!target) return { ok: false, error: "الحساب ده مش موجود" };
+      const existing = await db
+        .select()
+        .from(schema.blocks)
+        .where(and(eq(schema.blocks.blockerAccountId, myId), eq(schema.blocks.blockedAccountId, args.targetAccountId)));
+      if (existing.length === 0) {
+        await db.insert(schema.blocks).values({ blockerAccountId: myId, blockedAccountId: args.targetAccountId });
+      }
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  unblockUser: defineAction({
+    description: "Removes the signed-in caller's block on another account, so its content appears for the caller again.",
+    request: z.object({ token: z.string().min(1).max(200), targetAccountId: z.number().int().min(1) }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
+      const db = ctx.db<typeof schema>();
+      const myId = await accountIdForToken(ctx, args.token);
+      if (myId === schema.GUEST_ACCOUNT_ID) return { ok: false, error: "سجّل الدخول الأول" };
+      await db
+        .delete(schema.blocks)
+        .where(and(eq(schema.blocks.blockerAccountId, myId), eq(schema.blocks.blockedAccountId, args.targetAccountId)));
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  getBlockedUsers: defineAction({
+    description: "Returns the accounts the signed-in caller has blocked (name and photo), for managing blocks in the profile.",
+    request: z.object({ token: z.string().max(200).default("") }),
+    response: z.object({
+      blocked: z.array(z.object({ accountId: z.number(), name: z.string(), photoUrl: z.string() })),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const myId = await accountIdForToken(ctx, args.token);
+      if (myId === schema.GUEST_ACCOUNT_ID) return { blocked: [] };
+      const rows = await db.select().from(schema.blocks).where(eq(schema.blocks.blockerAccountId, myId));
+      const blocked = await Promise.all(rows.map(async (r) => {
+        const acc = await accountRowById(db, r.blockedAccountId);
+        return {
+          accountId: r.blockedAccountId,
+          name: acc?.name?.trim() ? acc.name.trim() : "حساب محذوف",
+          photoUrl: acc?.photoBlobKey ? await ctx.blobs.getUrl(acc.photoBlobKey) : "",
+        };
+      }));
+      return { blocked };
+    },
+  }),
+
+  getNotifications: defineAction({
+    description: "Returns the signed-in account's in-app notifications (newest first) and the unread count: footprint approval/rejection, Manar answers, and account suspension changes.",
+    request: z.object({ token: z.string().max(200).default("") }),
+    response: z.object({
+      notifications: z.array(z.object({
+        id: z.number(),
+        kind: z.string(),
+        title: z.string(),
+        body: z.string(),
+        refType: z.string(),
+        refId: z.number(),
+        isRead: z.boolean(),
+        createdAt: z.string(),
+      })),
+      unread: z.number(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const myId = await accountIdForToken(ctx, args.token);
+      if (myId === schema.GUEST_ACCOUNT_ID) return { notifications: [], unread: 0 };
+      const rows = await db.select().from(schema.appNotifications).where(eq(schema.appNotifications.accountId, myId));
+      const sorted = [...rows].sort((a, b) => b.id - a.id).slice(0, 100);
+      return {
+        notifications: sorted.map((n) => ({
+          id: n.id,
+          kind: n.kind,
+          title: n.title,
+          body: n.body,
+          refType: n.refType,
+          refId: n.refId,
+          isRead: n.isRead === 1,
+          createdAt: n.createdAt.toISOString(),
+        })),
+        unread: rows.filter((n) => n.isRead === 0).length,
+      };
+    },
+  }),
+
+  markNotificationsRead: defineAction({
+    description: "Marks in-app notifications as read: one notification by id, or all of the signed-in account's notifications when no id is given.",
+    request: z.object({ token: z.string().min(1).max(200), notificationId: z.number().int().min(0).default(0) }),
+    response: okResponse,
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const myId = await accountIdForToken(ctx, args.token);
+      if (myId !== schema.GUEST_ACCOUNT_ID) {
+        if (args.notificationId > 0) {
+          await db
+            .update(schema.appNotifications)
+            .set({ isRead: 1 })
+            .where(and(eq(schema.appNotifications.accountId, myId), eq(schema.appNotifications.id, args.notificationId)));
+        } else {
+          await db
+            .update(schema.appNotifications)
+            .set({ isRead: 1 })
+            .where(eq(schema.appNotifications.accountId, myId));
+        }
+      }
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  getReportsForReview: defineAction({
+    description: "Admin-only: returns every user report for the «الإبلاغات والأمان» review queue — pending first — with reporter and reported-author names/photos, the reported content snippet, reason, and status. Requires a valid admin session.",
+    request: z.object({ adminToken: z.string().max(200).default("") }),
+    response: z.object({
+      items: z.array(z.object({
+        id: z.number(),
+        targetType: z.string(),
+        targetId: z.number(),
+        targetAccountId: z.number(),
+        targetSnippet: z.string(),
+        reason: z.string(),
+        details: z.string(),
+        status: z.string(),
+        reporterName: z.string(),
+        reporterPhotoUrl: z.string(),
+        targetName: z.string(),
+        targetPhotoUrl: z.string(),
+        createdAt: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      const all = await db.select().from(schema.reports).orderBy(asc(schema.reports.id));
+      const accs = await db.select().from(schema.accounts);
+      const byId = new Map(accs.map((a) => [a.id, a]));
+      const fps = await db.select().from(schema.footprints);
+      const fpById = new Map(fps.map((f) => [f.id, f]));
+      const mqs = await db.select().from(schema.manarQuestions);
+      const mqById = new Map(mqs.map((q) => [q.id, q]));
+      const rank = (s: string) => (s === "pending" ? 0 : s === "reviewed" ? 1 : 2);
+      const sorted = [...all].sort((a, b) => rank(a.status) - rank(b.status) || b.id - a.id);
+      const items = await Promise.all(sorted.slice(0, 200).map(async (r) => {
+        const reporter = byId.get(r.reporterAccountId);
+        const targetAcc = byId.get(r.targetAccountId);
+        let snippet = "";
+        if (r.targetType === "footprint") snippet = fpById.get(r.targetId)?.body ?? "(البصمة اتحذفت)";
+        else if (r.targetType === "manar") snippet = mqById.get(r.targetId)?.question ?? "(السؤال اتحذف)";
+        else snippet = targetAcc ? `حساب ${targetAcc.name.trim() || targetAcc.email}` : "(الحساب اتحذف)";
+        return {
+          id: r.id,
+          targetType: r.targetType,
+          targetId: r.targetId,
+          targetAccountId: r.targetAccountId,
+          targetSnippet: snippet,
+          reason: r.reason,
+          details: r.details,
+          status: r.status,
+          reporterName: reporter?.name?.trim() ? reporter.name.trim() : "صديق",
+          reporterPhotoUrl: reporter?.photoBlobKey ? await ctx.blobs.getUrl(reporter.photoBlobKey) : "",
+          targetName: targetAcc?.name?.trim() ? targetAcc.name.trim() : "صديق",
+          targetPhotoUrl: targetAcc?.photoBlobKey ? await ctx.blobs.getUrl(targetAcc.photoBlobKey) : "",
+          createdAt: r.createdAt.toISOString(),
+        };
+      }));
+      return { items };
+    },
+  }),
+
+  moderateReport: defineAction({
+    description: "Admin-only: closes a user report as reviewed (an action was taken from the report card or the accounts folder) or dismissed (kept without action). Requires a valid admin session.",
+    request: z.object({
+      adminToken: z.string().max(200).default(""),
+      reportId: z.number().int().min(1),
+      decision: z.enum(["reviewed", "dismissed"]),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      await db
+        .update(schema.reports)
+        .set({ status: args.decision, updatedAt: new Date() })
+        .where(eq(schema.reports.id, args.reportId));
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  suspendAccount: defineAction({
+    description: "Admin-only: suspends a user account for a number of days (0 = permanent) with a reason. A suspended account cannot sign in anew or post/react/ask, its public footprints and published Manar Q&As are hidden from everyone, and it leaves the leaderboard, until the suspension ends or the admin lifts it. The user gets an in-app notification. Requires a valid admin session.",
+    request: z.object({
+      adminToken: z.string().max(200).default(""),
+      accountId: z.number().int().min(1),
+      days: z.number().int().min(0).max(3650),
+      reason: z.string().trim().max(300).default(""),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      const row = await accountRowById(db, args.accountId);
+      if (!row) return { ok: false, error: "الحساب غير موجود" };
+      const until = args.days === 0
+        ? new Date("9999-12-31T00:00:00.000Z")
+        : new Date(Date.now() + args.days * 24 * 60 * 60 * 1000);
+      await db
+        .update(schema.accounts)
+        .set({ suspendedUntil: until, suspensionReason: args.reason, updatedAt: new Date() })
+        .where(eq(schema.accounts.id, args.accountId));
+      const when = args.days === 0
+        ? "لأجل غير مسمّى"
+        : `لمدة ${args.days} ${args.days === 1 ? "يوم" : "أيام"}`;
+      await createAppNotification(db, {
+        accountId: args.accountId,
+        kind: "account_suspended",
+        title: "حسابك اتوقف مؤقتًا ⛔",
+        body: `الإدارة أوقفت حسابك ${when}${args.reason ? ` — السبب: ${args.reason}` : ""}. طول الإيقاف مش هتقدر تنشر ولا تتفاعل ومحتواك العام هيبقى مخفي عن الناس.`,
+        refType: "account",
+        refId: args.accountId,
+      });
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  unsuspendAccount: defineAction({
+    description: "Admin-only: lifts an account suspension immediately and notifies the user in-app that their account is active again. Requires a valid admin session.",
+    request: z.object({ adminToken: z.string().max(200).default(""), accountId: z.number().int().min(1) }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      const row = await accountRowById(db, args.accountId);
+      if (!row) return { ok: false, error: "الحساب غير موجود" };
+      await db
+        .update(schema.accounts)
+        .set({ suspendedUntil: null, suspensionReason: "", updatedAt: new Date() })
+        .where(eq(schema.accounts.id, args.accountId));
+      await createAppNotification(db, {
+        accountId: args.accountId,
+        kind: "account_unsuspended",
+        title: "رجع حسابك يشتغل ✅",
+        body: "الإدارة فكّت إيقاف حسابك — تقدر تنشر وتتفاعل من جديد. أهلًا بيك مرة تانية 🌷",
+        refType: "account",
+        refId: args.accountId,
+      });
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+  getAdminPendingCounts: defineAction({
+    description: "Admin-only: returns the live pending-review counts for the admin alert badge — pending «اترك بصمة» footprints, pending «اسأل منار» questions, and pending user reports — plus the total and the latest pending id per type so the client can detect new arrivals and fire a system notification while the app is open. Requires a valid admin session.",
+    request: z.object({ adminToken: z.string().max(200).default("") }),
+    response: z.object({
+      footprints: z.number(),
+      manar: z.number(),
+      reports: z.number(),
+      total: z.number(),
+      latestFootprintId: z.number(),
+      latestManarId: z.number(),
+      latestReportId: z.number(),
+    }),
+    async handler(ctx, args) {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      const fps = await db.select().from(schema.footprints).where(eq(schema.footprints.status, "pending"));
+      const mqs = await db.select().from(schema.manarQuestions).where(eq(schema.manarQuestions.status, "pending"));
+      const rps = await db.select().from(schema.reports).where(eq(schema.reports.status, "pending"));
+      const maxId = (rows: { id: number }[]) => rows.reduce((m, r) => (r.id > m ? r.id : m), 0);
+      return {
+        footprints: fps.length,
+        manar: mqs.length,
+        reports: rps.length,
+        total: fps.length + mqs.length + rps.length,
+        latestFootprintId: maxId(fps),
+        latestManarId: maxId(mqs),
+        latestReportId: maxId(rps),
+      };
+    },
+  }),
+} satisfies ActionsModule;
