@@ -1,0 +1,16 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      DATA_DIR: /var/data
+      PORT: "3000"
+    volumes:
+      - sayahdin-data:/var/data
+
+volumes:
+  sayahdin-data:
