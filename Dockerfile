@@ -19,5 +19,6 @@ RUN mkdir -p public \
   && test -f public/index.html
 ENV DATA_DIR=/var/data
 RUN mkdir -p /var/data
+VOLUME /var/data
 EXPOSE 10000
 CMD ["bun", "run", "start"]
