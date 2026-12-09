@@ -196,7 +196,7 @@ const PUBLISH_DEFAULTS = {
   // رابط نسخة الويب/الخادم العام اللي نشره المالك فعليًا على Cloady (٩ ديسمبر
   // ٢٠٢٦) واتحقق منه حيًّا: ده الافتراضي اللي بيظهر في خانة «رابط نسخة
   // الويب/الخادم» في مركز النشر لحد ما المالك يحفظ رابطًا تاني من الإدارة.
-  publicUrl: "https://sayahdin-glujag2p-waelfarag505050.cloady.io",
+  publicUrl: "https://sayahdin-s2o4oerx-waelfarag505050.cloady.io",
   packageName: "com.sayahdin.app",
   sha256Fingerprint: "",
   emailFrom: "",
