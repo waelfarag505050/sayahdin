@@ -193,7 +193,10 @@ async function requireAdmin(ctx: Ctx, token: string): Promise<void> {
 // في أي response — ردود الأفعال بترجع حالة «مهيّأ/مش مهيّأ» بس.
 type PublishConfigRow = typeof schema.publishConfig.$inferSelect;
 const PUBLISH_DEFAULTS = {
-  publicUrl: "",
+  // رابط نسخة الويب/الخادم العام اللي نشره المالك فعليًا على Cloady (٩ ديسمبر
+  // ٢٠٢٦) واتحقق منه حيًّا: ده الافتراضي اللي بيظهر في خانة «رابط نسخة
+  // الويب/الخادم» في مركز النشر لحد ما المالك يحفظ رابطًا تاني من الإدارة.
+  publicUrl: "https://sayahdin-glujag2p-waelfarag505050.cloady.io",
   packageName: "com.sayahdin.app",
   sha256Fingerprint: "",
   emailFrom: "",
@@ -208,7 +211,7 @@ async function publishConfigValues(db: AdminDb): Promise<typeof PUBLISH_DEFAULTS
   const row = await publishConfigRow(db);
   if (!row) return { ...PUBLISH_DEFAULTS };
   return {
-    publicUrl: row.publicUrl,
+    publicUrl: row.publicUrl || PUBLISH_DEFAULTS.publicUrl,
     packageName: row.packageName || PUBLISH_DEFAULTS.packageName,
     sha256Fingerprint: row.sha256Fingerprint,
     emailFrom: row.emailFrom,

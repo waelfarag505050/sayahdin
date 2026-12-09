@@ -6,7 +6,12 @@
 // - قاعدة البيانات SQLite في ‎DATA_DIR/app.db‎ وبتتجهّز تلقائيًا أول تشغيل
 //   بتشغيل هجرات ‎drizzle/‎ بالترتيب على قاعدة فاضية بس.
 // - الملفات المرفوعة (صور الحسابات والبصمات وصور الإدارة) بتتحفظ في
-//   ‎DATA_DIR/blobs/‎ وبتتقدّم من ‎/blobs/<key>‎.
+//   ‎DATA_DIR/blobs/‎ وبتتقدّم من ‎/blobs/<key>‎، وروابطها في ردود الأفعال
+//   مطلقة بأصل الخادم نفسه (من مضيف كل طلب) عشان توصل من غلاف الـAPK اللي
+//   أصله المحلي ‎https://localhost‎ — و‎/actions‎ بيبعت ترويسات CORS لنفس
+//   السبب: الغلاف بينادي الأفعال من أصل مختلف فالمتصفح/الويب‌فيو بيطلب إذن
+//   CORS صريح، والأفعال مصادقتها برموز في جسم الطلب مش بكوكيز فالسماح
+//   بأي أصل آمن هنا.
 // - ‎GET /health‎ بيرد ‎{ ok: true }‎ (مسار فحص الصحة في ‎render.yaml‎).
 //
 // متغيرات البيئة: ‎PORT‎ (المنفذ — Render بيحطه بنفسه)، ‎DATA_DIR‎ (مجلد البيانات
@@ -69,38 +74,58 @@ function blobPath(key: string): string {
   return join(BLOBS_DIR, safe);
 }
 
-const blobs: Ctx["blobs"] = {
-  async put(key, bytes, opts) {
-    const path = blobPath(key);
-    mkdirSync(dirname(path), { recursive: true });
-    await Bun.write(path, bytes);
-    await Bun.write(
-      `${path}.type`,
-      opts?.contentType || "application/octet-stream",
-    );
-  },
-  async getUrl(key) {
-    const encoded = key
-      .split("/")
-      .map((seg) => encodeURIComponent(seg))
-      .join("/");
-    return `/blobs/${encoded}`;
-  },
-  async head(key) {
-    const file = Bun.file(blobPath(key));
-    if (!(await file.exists())) return null;
-    const typeFile = Bun.file(`${blobPath(key)}.type`);
-    const contentType = (await typeFile.exists())
-      ? (await typeFile.text()).trim()
-      : "application/octet-stream";
-    return { contentType, size: file.size };
-  },
-};
+function blobsFor(base: string): Ctx["blobs"] {
+  return {
+    async put(key, bytes, opts) {
+      const path = blobPath(key);
+      mkdirSync(dirname(path), { recursive: true });
+      await Bun.write(path, bytes);
+      await Bun.write(
+        `${path}.type`,
+        opts?.contentType || "application/octet-stream",
+      );
+    },
+    async getUrl(key) {
+      const encoded = key
+        .split("/")
+        .map((seg) => encodeURIComponent(seg))
+        .join("/");
+      return `${base}/blobs/${encoded}`;
+    },
+    async head(key) {
+      const file = Bun.file(blobPath(key));
+      if (!(await file.exists())) return null;
+      const typeFile = Bun.file(`${blobPath(key)}.type`);
+      const contentType = (await typeFile.exists())
+        ? (await typeFile.text()).trim()
+        : "application/octet-stream";
+      return { contentType, size: file.size };
+    },
+  };
+}
 
-const ctx: Ctx = {
-  db: () => db,
-  blobs,
-  invalidateQueries: () => {},
+// سياق كل طلب: أصل الروابط المطلقة بييجي من مضيف الطلب نفسه (الخادم خلف وسيط
+// الاستضافة بيستقبل اسمه العام في ترويسات الطلب)، فالروابط بتطلع صح على أي
+// استضافة من غير إعداد يدوي لعنوان الخادم.
+function ctxFor(req: Request): Ctx {
+  const url = new URL(req.url);
+  const proto = req.headers.get("x-forwarded-proto") ?? url.protocol.replace(":", "");
+  const host = req.headers.get("x-forwarded-host") ?? req.headers.get("host") ?? url.host;
+  return {
+    db: () => db,
+    blobs: blobsFor(`${proto}://${host}`),
+    invalidateQueries: () => {},
+  };
+}
+
+// ترويسات CORS لمسار الأفعال: غلاف الـAPK (أصله ‎https://localhost‎) بينادي
+// الأفعال عبر الأصول، وعميل التطبيق بيبعت ‎Content-Type: application/json‎
+// و‎x-request-id‎ فالاتنين لازم يتسمح بيهم في الرد على طلب التحقق المسبق.
+const CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, X-Request-Id",
+  "Access-Control-Max-Age": "86400",
 };
 
 // ---------- تقديم الملفات الثابتة مع دعم Range (لتنزيلات التطبيق الكبيرة) ----------
@@ -174,20 +199,26 @@ const server = Bun.serve({
     }
 
     // أفعال التطبيق: ‎POST /actions‎ (وكمان ‎/actions/‎ بأي شرطة أخيرة)
+    // طلب التحقق المسبق من غلاف الـAPK (CORS) بييجي ‎OPTIONS‎ على نفس المسار.
+    if ((path === "/actions" || path === "/actions/") && req.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
     if (req.method === "POST" && (path === "/actions" || path === "/actions/")) {
+      const respond = (body: unknown, status = 200): Response => {
+        const res = Response.json(body, { status });
+        for (const [k, v] of Object.entries(CORS_HEADERS)) res.headers.set(k, v);
+        return res;
+      };
       let body: { action?: unknown; args?: unknown };
       try {
         body = (await req.json()) as { action?: unknown; args?: unknown };
       } catch {
-        return Response.json({ error: "invalid JSON body" }, { status: 400 });
+        return respond({ error: "invalid JSON body" }, 400);
       }
       const name = typeof body.action === "string" ? body.action : "";
       const def = (Actions as Record<string, (typeof Actions)[keyof typeof Actions]>)[name];
       if (!def) {
-        return Response.json(
-          { error: `unknown action: ${name || "(empty)"}` },
-          { status: 404 },
-        );
+        return respond({ error: `unknown action: ${name || "(empty)"}` }, 404);
       }
       // التحقق من مدخلات الطلب بنفس مخططات Zod بتاعة الأفعال (بتطبّق القيم
       // الافتراضية وحدود الحقول زي خادم Muse بالظبط)
@@ -199,19 +230,16 @@ const server = Bun.serve({
           e && typeof e === "object" && "issues" in e
             ? (e as { issues: unknown }).issues
             : undefined;
-        return Response.json(
-          { error: "invalid args", issues },
-          { status: 400 },
-        );
+        return respond({ error: "invalid args", issues }, 400);
       }
       try {
-        const result = await def.handler(ctx, args);
+        const result = await def.handler(ctxFor(req), args);
         const checked = def.response.safeParse(result);
-        return Response.json({ data: checked.success ? checked.data : result });
+        return respond({ data: checked.success ? checked.data : result });
       } catch (e) {
         const message =
           e instanceof Error ? e.message : "تعذّرت معالجة الطلب، حاول مرة أخرى";
-        return Response.json({ error: message }, { status: 400 });
+        return respond({ error: message }, 400);
       }
     }
 
