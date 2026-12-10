@@ -245,7 +245,7 @@ self.addEventListener("push", (e) => {
   let data = { title: "سيهدين", body: "" };
   try { if (e.data) data = { ...data, ...e.data.json() }; } catch { /* نص عادي */ }
   e.waitUntil(self.registration.showNotification(data.title, {
-    body: data.body, dir: "rtl", lang: "ar-EG", icon: "/icons/icon-192.png", badge: "/icons/icon-192.png",
+    body: data.body, dir: "rtl", lang: "ar-EG", icon: "/icons/icon-192.png", badge: "/icons/badge-192.png",
   }));
 });
 self.addEventListener("notificationclick", (e) => {
