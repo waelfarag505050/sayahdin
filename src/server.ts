@@ -78,6 +78,16 @@ if (tableExists("publish_config")) {
     sqlite.exec("ALTER TABLE publish_config ADD COLUMN vapid_private_key text DEFAULT '' NOT NULL");
     console.log("[sayahdin] column patch applied: publish_config.vapid_private_key");
   }
+  // أعمدة ربط Firebase/FCM (هجرة 0016 في نسخة الـSpace): نفس الترقيع الآمن
+  // لقواعد قائمة — معرّف المشروع ومحتوى ملف حساب الخدمة (سرّ خادمي).
+  if (!cols.some((c) => c.name === "fcm_project_id")) {
+    sqlite.exec("ALTER TABLE publish_config ADD COLUMN fcm_project_id text DEFAULT '' NOT NULL");
+    console.log("[sayahdin] column patch applied: publish_config.fcm_project_id");
+  }
+  if (!cols.some((c) => c.name === "fcm_service_account_json")) {
+    sqlite.exec("ALTER TABLE publish_config ADD COLUMN fcm_service_account_json text DEFAULT '' NOT NULL");
+    console.log("[sayahdin] column patch applied: publish_config.fcm_service_account_json");
+  }
 
   // حقن مفاتيح VAPID من بيئة الاستضافة: لو VAPID_PRIVATE_KEY (أو العام)
   // محطوط في متغيرات بيئة الخدمة، بيتحفظ في صف إعدادات النشر وقت التشغيل
@@ -99,7 +109,59 @@ if (tableExists("publish_config")) {
       .run(envVapidPublic, envVapidPrivate, now);
     console.log("[sayahdin] VAPID keys seeded from environment");
   }
+
+  // حقن ربط Firebase/FCM من بيئة الاستضافة: لو FCM_SERVICE_ACCOUNT_JSON
+  // (محتوى ملف حساب الخدمة كاملًا) محطوط في متغيرات بيئة الخدمة، بيتحفظ في
+  // صف إعدادات النشر وقت التشغيل — نفس نمط VAPID بالظبط — عشان الأفعال تقرأ
+  // الربط من مصدر واحد (قاعدة البيانات). FCM_PROJECT_ID اختياري (المعرّف
+  // بييجي من جوه الملف نفسه لو الخانة فاضية). المحتوى نفسه مش بيتلجّ ولا
+  // بيظهر في أي رد أبدًا، ولو شكله مش JSON سليم بنتجاهله بدل ما نوقّع الخادم.
+  const envFcmSa = (process.env.FCM_SERVICE_ACCOUNT_JSON ?? "").trim();
+  const envFcmProject = (process.env.FCM_PROJECT_ID ?? "").trim();
+  if (envFcmSa) {
+    let envFcmValid = false;
+    try {
+      const parsedSa: unknown = JSON.parse(envFcmSa);
+      envFcmValid =
+        !!parsedSa &&
+        typeof parsedSa === "object" &&
+        !Array.isArray(parsedSa) &&
+        typeof (parsedSa as Record<string, unknown>).private_key === "string" &&
+        typeof (parsedSa as Record<string, unknown>).client_email === "string";
+    } catch {
+      envFcmValid = false;
+    }
+    if (envFcmValid) {
+      const now = Date.now();
+      sqlite
+        .query(
+          `INSERT INTO publish_config (id, public_url, package_name, sha256_fingerprint, email_from, email_api_key, vapid_public_key, vapid_private_key, fcm_project_id, fcm_service_account_json, updated_at)
+           VALUES (1, '', 'com.sayahdin.app', '', '', '', '', '', ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             fcm_project_id = CASE WHEN excluded.fcm_project_id <> '' THEN excluded.fcm_project_id ELSE publish_config.fcm_project_id END,
+             fcm_service_account_json = excluded.fcm_service_account_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(envFcmProject, envFcmSa, now);
+      console.log("[sayahdin] FCM service account seeded from environment");
+    } else {
+      console.log("[sayahdin] FCM_SERVICE_ACCOUNT_JSON present but not a valid service-account JSON — ignored");
+    }
+  }
 }
+
+// جدول توكنات أجهزة FCM (هجرة 0016): بيتعمل هنا لو مش موجود، لأن الهجرات
+// فوق بتشتغل على القواعد الفاضية بس — والقواعد القائمة لازم تلاقي الجدول
+// جاهزًا أول ما أفعال FCM تتنادى.
+sqlite.exec(`CREATE TABLE IF NOT EXISTS fcm_tokens (
+  id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
+  account_id integer DEFAULT 0 NOT NULL,
+  token text NOT NULL,
+  platform text DEFAULT 'android' NOT NULL,
+  created_at integer NOT NULL,
+  updated_at integer NOT NULL
+)`);
+sqlite.exec("CREATE UNIQUE INDEX IF NOT EXISTS fcm_tokens_token_unique ON fcm_tokens (token)");
 
 // ---------- مخزن الملفات (blobs) على القرص ----------
 function blobPath(key: string): string {

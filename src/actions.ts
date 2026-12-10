@@ -209,6 +209,11 @@ const PUBLISH_DEFAULTS = {
   // خادميًا بس (حقل vapid_private_key أو متغير البيئة VAPID_PRIVATE_KEY).
   vapidPublicKey: "BBcV7fu9mYanNeEQEaelYKg_sk62gQ8pied6sLIB20HBBC-zURF33Nl-EmRqpsr8c2VQunTsKNkMwQ1-_wAAnoo",
   vapidPrivateKey: "",
+  // ربط Firebase/FCM: فاضي افتراضيًا لحد ما المالك يعمل مشروعه على Firebase
+  // Console بحساب جوجل بتاعه ويحط معرّف المشروع ومحتوى ملف مفتاح حساب
+  // الخدمة من كارت FCM في مركز النشر — مفيش أي قيمة افتراضية ممكن تتحط هنا.
+  fcmProjectId: "",
+  fcmServiceAccountJson: "",
 };
 async function publishConfigRow(db: AdminDb): Promise<PublishConfigRow | null> {
   const rows = await db.select().from(schema.publishConfig).where(eq(schema.publishConfig.id, 1));
@@ -225,6 +230,8 @@ async function publishConfigValues(db: AdminDb): Promise<typeof PUBLISH_DEFAULTS
     emailApiKey: row.emailApiKey,
     vapidPublicKey: row.vapidPublicKey || PUBLISH_DEFAULTS.vapidPublicKey,
     vapidPrivateKey: row.vapidPrivateKey,
+    fcmProjectId: row.fcmProjectId,
+    fcmServiceAccountJson: row.fcmServiceAccountJson,
   };
 }
 
@@ -481,6 +488,172 @@ async function pushAdminBroadcast(db: AdminDb, broadcast: AdminBroadcast): Promi
     });
     await sendPushToAll(db, payload, keys, "high");
   } catch { /* الدفع تحسين سرعة بس: فشله ما يبوّظش حفظ الرسالة */ }
+}
+
+// ---------- إشعارات FCM الحقيقية لغلاف الـAPK (Firebase Cloud Messaging) ----------
+// Web Push اللي فوق بيغطي نسخة الويب بس؛ أجهزة الـAPK بتستلم دفعها من خدمة
+// جوجل FCM نفسها. الخادم بيبعت عبر واجهة FCM HTTP v1: بيوقّع JWT بالمفتاح
+// الخاص لحساب خدمة مشروع Firebase بتاع المالك (RS256 بـ WebCrypto، من غير
+// أي مكتبة خارجية) وبيبدّله برمز وصول OAuth2 قصير العمر، وبعدين بيبعت لكل
+// توكن جهاز مسجّل في جدول fcm_tokens. بيانات حساب الخدمة (ملف JSON كامل)
+// سرّ خادمي صرف: بتتحفظ في إعدادات النشر وبتتقرا هنا بس، وممنوع ترجع في
+// أي رد. التوكن المؤقت بيتحفظ في ذاكرة العملية لحد ما يقرب ينتهي.
+type FcmServiceAccount = { projectId: string; clientEmail: string; privateKey: string };
+function parseFcmServiceAccount(cfg: typeof PUBLISH_DEFAULTS): FcmServiceAccount | null {
+  const raw = (cfg.fcmServiceAccountJson || "").trim();
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const o = parsed as Record<string, unknown>;
+    const projectId = typeof o.project_id === "string" ? o.project_id.trim() : "";
+    const clientEmail = typeof o.client_email === "string" ? o.client_email.trim() : "";
+    const privateKey = typeof o.private_key === "string" ? o.private_key : "";
+    if (!projectId || !clientEmail || !privateKey.includes("BEGIN PRIVATE KEY")) return null;
+    // معرّف المشروع اللي المالك كتبه في خانته بياخد الأولوية لو موجود،
+    // ولو فاضي بنستخدم اللي جوه ملف حساب الخدمة نفسه.
+    return { projectId: cfg.fcmProjectId.trim() || projectId, clientEmail, privateKey };
+  } catch {
+    return null;
+  }
+}
+
+function fcmConfigured(cfg: typeof PUBLISH_DEFAULTS): boolean {
+  return parseFcmServiceAccount(cfg) !== null;
+}
+
+// فكّ جسم مفتاح PEM (PKCS#8) لبايتات: بنشيل سطور الترويسة وبنفك Base64.
+function pemToBytes(pem: string): Uint8Array {
+  const body = pem
+    .replace(/-----BEGIN [^-]+-----/g, "")
+    .replace(/-----END [^-]+-----/g, "")
+    .replace(/\s+/g, "");
+  const bin = atob(body);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+let fcmAccessTokenCache: { token: string; expiresAt: number; clientEmail: string } | null = null;
+async function fcmAccessToken(sa: FcmServiceAccount): Promise<string> {
+  const now = Date.now();
+  if (fcmAccessTokenCache && fcmAccessTokenCache.clientEmail === sa.clientEmail && fcmAccessTokenCache.expiresAt > now + 60000) {
+    return fcmAccessTokenCache.token;
+  }
+  const key = await crypto.subtle.importKey(
+    "pkcs8",
+    pemToBytes(sa.privateKey),
+    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const enc = new TextEncoder();
+  const header = bytesToB64url(enc.encode(JSON.stringify({ alg: "RS256", typ: "JWT" })));
+  const nowSec = Math.floor(now / 1000);
+  const claims = bytesToB64url(enc.encode(JSON.stringify({
+    iss: sa.clientEmail,
+    scope: "https://www.googleapis.com/auth/firebase.messaging",
+    aud: "https://oauth2.googleapis.com/token",
+    iat: nowSec,
+    exp: nowSec + 3600,
+  })));
+  const signingInput = `${header}.${claims}`;
+  const sig = new Uint8Array(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", key, enc.encode(signingInput)));
+  const assertion = `${signingInput}.${bytesToB64url(sig)}`;
+  const res = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion,
+    }).toString(),
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!res.ok) throw new Error(`Google OAuth ردّت بحالة ${res.status}`);
+  const data: unknown = await res.json().catch(() => null);
+  const token = data && typeof data === "object" && typeof (data as Record<string, unknown>).access_token === "string"
+    ? ((data as Record<string, unknown>).access_token as string)
+    : "";
+  if (!token) throw new Error("Google OAuth ما رجّعتش رمز وصول");
+  fcmAccessTokenCache = { token, expiresAt: now + 55 * 60 * 1000, clientEmail: sa.clientEmail };
+  return token;
+}
+
+// إرسال إشعار FCM واحد لتوكن جهاز واحد عبر HTTP v1. النتيجة: sent نجح،
+// gone التوكن ميت (التطبيق اتشال أو التوكن اتبدّل — بيتحذف)، failed غير كده.
+async function sendFcmToToken(
+  sa: FcmServiceAccount,
+  accessToken: string,
+  token: string,
+  title: string,
+  body: string,
+): Promise<"sent" | "gone" | "failed"> {
+  try {
+    const res = await fetch(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(sa.projectId)}/messages:send`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        message: {
+          token,
+          notification: { title, body },
+          android: {
+            priority: "HIGH",
+            notification: { icon: "ic_stat_icon", color: "#14532d", sound: "default" },
+          },
+          data: { kind: "chick_broadcast" },
+        },
+      }),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (res.ok) return "sent";
+    if (res.status === 404) return "gone";
+    const text = (await res.text().catch(() => "")).slice(0, 500);
+    if (text.includes("UNREGISTERED") || text.includes("registration-token-not-registered")) return "gone";
+    return "failed";
+  } catch {
+    return "failed";
+  }
+}
+
+// إرسال إشعار FCM لكل التوكنات المسجّلة بالتوازي مع حذف التوكنات الميتة.
+// بيرجع null لو ربط Firebase مش مهيّأ أصلًا (المالك لسه ما حطش حساب الخدمة)،
+// فاللي بينادي يقدر يفرّق بين «مش مربوط» و«اتبعت».
+async function sendFcmToAll(
+  db: AdminDb,
+  cfg: typeof PUBLISH_DEFAULTS,
+  title: string,
+  body: string,
+): Promise<{ sent: number; removed: number; failed: number; total: number } | null> {
+  const sa = parseFcmServiceAccount(cfg);
+  if (!sa) return null;
+  const rows = await db.select().from(schema.fcmTokens);
+  if (rows.length === 0) return { sent: 0, removed: 0, failed: 0, total: 0 };
+  const accessToken = await fcmAccessToken(sa);
+  const results = await Promise.all(rows.map(async (row) => ({ row, result: await sendFcmToToken(sa, accessToken, row.token, title, body) })));
+  let sent = 0;
+  let removed = 0;
+  let failed = 0;
+  for (const { row, result } of results) {
+    if (result === "sent") sent++;
+    else if (result === "gone") {
+      removed++;
+      await db.delete(schema.fcmTokens).where(eq(schema.fcmTokens.token, row.token));
+    } else failed++;
+  }
+  return { sent, removed, failed, total: rows.length };
+}
+
+// دفع FCM فوري لرسالة كتكوت جديدة لكل أجهزة الـAPK المسجّلة: بيتنادى من حفظ
+// محتوى الإدارة جنب دفع Web Push بالظبط. لو الربط مش مهيّأ أو مفيش أجهزة
+// مسجّلة بيخلّص بهدوء — الرسالة محفوظة وهتوصل من استطلاع التطبيق المفتوح.
+async function pushBroadcastViaFcm(db: AdminDb, broadcast: AdminBroadcast): Promise<void> {
+  try {
+    const cfg = await publishConfigValues(db);
+    await sendFcmToAll(db, cfg, "رسالة جديدة 📨", broadcast.text.slice(0, 300));
+  } catch { /* الدفع تحسين توصيل بس: فشله ما يبوّظش حفظ الرسالة */ }
 }
 
 function isValidBirthDate(value: string): boolean {
@@ -810,6 +983,9 @@ export const Actions = {
       const nextBroadcast = parseAdminBroadcast(json);
       if (nextBroadcast && (previousBroadcast?.sentAt !== nextBroadcast.sentAt || previousBroadcast?.text !== nextBroadcast.text)) {
         await pushAdminBroadcast(db, nextBroadcast);
+        // ونفس الرسالة بتتدفع بـFCM لأجهزة الـAPK المسجّلة فتوصل والتطبيق
+        // مقفول خالص — ده الطريق اللي كان ناقص فعلًا (Web Push للويب بس).
+        await pushBroadcastViaFcm(db, nextBroadcast);
       }
       return { ok: true };
     },
@@ -1004,6 +1180,7 @@ export const Actions = {
       await db.delete(schema.blocks).where(eq(schema.blocks.blockedAccountId, accountId));
       await db.delete(schema.appNotifications).where(eq(schema.appNotifications.accountId, accountId));
       await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.accountId, accountId));
+      await db.delete(schema.fcmTokens).where(eq(schema.fcmTokens.accountId, accountId));
       await db.delete(schema.sessions).where(eq(schema.sessions.accountId, accountId));
       await db.delete(schema.accounts).where(eq(schema.accounts.id, accountId));
       ctx.invalidateQueries();
@@ -1411,7 +1588,7 @@ export const Actions = {
   }),
 
   getPublishStatus: defineAction({
-    description: "Returns the public Android-publishing status of «سيهدين» for the in-app Publishing Center: the public URL and Android package name, the signing-certificate fingerprint, whether real-email delivery is configured on the server (never the API key itself), the public VAPID key for Web Push subscriptions, and how many push subscriptions are stored.",
+    description: "Returns the public Android-publishing status of «سيهدين» for the in-app Publishing Center: the public URL and Android package name, the signing-certificate fingerprint, whether real-email delivery is configured on the server (never the API key itself), the public VAPID key for Web Push subscriptions, how many push subscriptions are stored, and the Firebase/FCM link state (project id and whether a valid service-account key is stored server-side — the key itself is never returned — plus how many FCM device tokens are registered).",
     request: z.object({}),
     response: z.object({
       publicUrl: z.string(),
@@ -1422,12 +1599,17 @@ export const Actions = {
       vapidPublicKey: z.string(),
       vapidConfigured: z.boolean(),
       pushSubscriptions: z.number(),
+      fcmConfigured: z.boolean(),
+      fcmProjectId: z.string(),
+      fcmTokens: z.number(),
     }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
       const cfg = await publishConfigValues(db);
       const subs = await db.select().from(schema.pushSubscriptions);
       const keys = resolveVapidKeys(cfg);
+      const fcmRows = await db.select().from(schema.fcmTokens);
+      const sa = parseFcmServiceAccount(cfg);
       return {
         publicUrl: cfg.publicUrl,
         packageName: cfg.packageName,
@@ -1437,12 +1619,15 @@ export const Actions = {
         vapidPublicKey: keys.publicKey,
         vapidConfigured: keys.publicKey !== "" && keys.privateKey !== "",
         pushSubscriptions: subs.length,
+        fcmConfigured: sa !== null,
+        fcmProjectId: sa?.projectId ?? cfg.fcmProjectId,
+        fcmTokens: fcmRows.length,
       };
     },
   }),
 
   savePublishConfig: defineAction({
-    description: "Admin-only: saves the Android-publishing configuration (public URL, package name, signing fingerprint, email sender, VAPID public key, and optionally the email provider API key and the VAPID private key). Both keys are stored server-side only and are never returned to any client; an empty key keeps the previously saved one unless its clear flag is set.",
+    description: "Admin-only: saves the Android-publishing configuration (public URL, package name, signing fingerprint, email sender, VAPID public key, optionally the email provider API key and the VAPID private key, and the Firebase/FCM link: project id plus optionally the service-account JSON). All keys are stored server-side only and are never returned to any client; an empty key keeps the previously saved one unless its clear flag is set. A newly pasted service-account JSON is validated (must parse and carry project_id, client_email and a private key) before it is stored.",
     request: z.object({
       adminToken: z.string().min(1).max(200),
       publicUrl: z.string().trim().max(500).default(""),
@@ -1454,28 +1639,54 @@ export const Actions = {
       vapidPublicKey: z.string().trim().max(500).default(""),
       vapidPrivateKey: z.string().trim().max(500).default(""),
       clearVapidKey: z.boolean().default(false),
+      fcmProjectId: z.string().trim().max(200).default(""),
+      fcmServiceAccountJson: z.string().trim().max(20000).default(""),
+      clearFcmKey: z.boolean().default(false),
     }),
-    response: z.object({ ok: z.boolean(), error: z.string(), emailConfigured: z.boolean(), vapidConfigured: z.boolean() }),
-    async handler(ctx, args): Promise<{ ok: boolean; error: string; emailConfigured: boolean; vapidConfigured: boolean }> {
+    response: z.object({ ok: z.boolean(), error: z.string(), emailConfigured: z.boolean(), vapidConfigured: z.boolean(), fcmConfigured: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string; emailConfigured: boolean; vapidConfigured: boolean; fcmConfigured: boolean }> {
       await requireAdmin(ctx, args.adminToken);
       const db = ctx.db<typeof schema>();
+      const notConfigured = { emailConfigured: false, vapidConfigured: false, fcmConfigured: false };
       if (args.publicUrl && !/^https:\/\/.+/i.test(args.publicUrl)) {
-        return { ok: false, error: "الرابط العام لازم يبدأ بـ https://", emailConfigured: false, vapidConfigured: false };
+        return { ok: false, error: "الرابط العام لازم يبدأ بـ https://", ...notConfigured };
       }
       if (args.packageName && !/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/i.test(args.packageName)) {
-        return { ok: false, error: "اسم الحزمة شكله مش سليم — مثال: com.sayahdin.app", emailConfigured: false, vapidConfigured: false };
+        return { ok: false, error: "اسم الحزمة شكله مش سليم — مثال: com.sayahdin.app", ...notConfigured };
       }
       if (args.emailFrom && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(args.emailFrom)) {
-        return { ok: false, error: "بريد «من» شكله مش سليم — اكتبه بصيغة name@example.com", emailConfigured: false, vapidConfigured: false };
+        return { ok: false, error: "بريد «من» شكله مش سليم — اكتبه بصيغة name@example.com", ...notConfigured };
       }
       const prev = await publishConfigValues(db);
       const emailApiKey = args.clearEmailKey ? "" : args.emailApiKey !== "" ? args.emailApiKey : prev.emailApiKey;
       const vapidPrivateKey = args.clearVapidKey ? "" : args.vapidPrivateKey !== "" ? args.vapidPrivateKey : prev.vapidPrivateKey;
+      // ربط Firebase: معرّف المشروع وملف حساب الخدمة بيتحفظوا زي الأسرار
+      // بالظبط (فاضي = خليه زي ما هو). ملف جديد بيتلصق بيتم التحقق من شكله
+      // قبل الحفظ: لازم يكون JSON فيه project_id وclient_email ومفتاح خاص —
+      // ولو اللي اتلصق هو google-services.json (ملف إعداد التطبيق، مفيهوش
+      // مفتاح خدمة) بنرفضه برسالة بتفرّق بين الملفين عشان المالك ما يتلخبطش.
+      const fcmProjectId = args.fcmProjectId !== "" ? args.fcmProjectId : prev.fcmProjectId;
+      let fcmServiceAccountJson = args.clearFcmKey ? "" : args.fcmServiceAccountJson !== "" ? args.fcmServiceAccountJson : prev.fcmServiceAccountJson;
+      if (!args.clearFcmKey && args.fcmServiceAccountJson !== "") {
+        let parsedSa: unknown = null;
+        try { parsedSa = JSON.parse(args.fcmServiceAccountJson); } catch { parsedSa = null; }
+        if (!parsedSa || typeof parsedSa !== "object" || Array.isArray(parsedSa)) {
+          return { ok: false, error: "محتوى ملف حساب الخدمة مش JSON سليم — افتح الملف اللي نزّلته من Firebase (Service accounts ← Generate new private key) وانسخ محتواه كله والصقه زي ما هو", ...notConfigured };
+        }
+        const saObj = parsedSa as Record<string, unknown>;
+        if (typeof saObj.private_key !== "string" || typeof saObj.client_email !== "string") {
+          return { ok: false, error: "الملف اللي لصقته مش ملف حساب خدمة — شكله google-services.json بتاع إعداد التطبيق. ملف حساب الخدمة بينزّل من Firebase Console ← إعدادات المشروع ← Service accounts ← Generate new private key، وهو اللي بيتحط هنا", ...notConfigured };
+        }
+        if (typeof saObj.project_id !== "string" || saObj.project_id.trim() === "") {
+          return { ok: false, error: "ملف حساب الخدمة ناقص معرّف المشروع (project_id) — نزّل ملفًا جديدًا من Firebase والصقه كاملًا", ...notConfigured };
+        }
+        fcmServiceAccountJson = args.fcmServiceAccountJson;
+      }
       // مفتاح جديد قصير جدًا = لصق ما اكتملش (مفاتيح Brevo وResend الحقيقية
       // أطول من كده بكتير) — بنرفضه برسالة واضحة بدل ما يتحفظ ويبان بعدين
       // إن الخدمة «مش مهيّأة» من غير سبب مفهوم.
       if (!args.clearEmailKey && args.emailApiKey !== "" && args.emailApiKey.length < 20) {
-        return { ok: false, error: "المفتاح اللي في الخانة قصير جدًا — شكله ما اتلصقش كامل. انسخ مفتاح Brevo كله (بيبدأ بـ xkeysib- وطويل) والصقه من جديد وبعدين احفظ", emailConfigured: false, vapidConfigured: false };
+        return { ok: false, error: "المفتاح اللي في الخانة قصير جدًا — شكله ما اتلصقش كامل. انسخ مفتاح Brevo كله (بيبدأ بـ xkeysib- وطويل) والصقه من جديد وبعدين احفظ", ...notConfigured };
       }
       // الحقول الفاضية في طلب الحفظ ما تمسحش المحفوظ قبلها: بريد «من» ومفتاح
       // VAPID العام بيتحفظوا زي المفاتيح السرية بالظبط (فاضي = خليه زي ما هو).
@@ -1488,7 +1699,7 @@ export const Actions = {
       // مفتاح من غير بريد «من» مالوش معنى: بنوقف الحفظ برسالة صريحة بدل ما
       // يعدّي ويفضل emailConfigured راجع false من غير تفسير.
       if (emailApiKey !== "" && emailFrom === "") {
-        return { ok: false, error: "بريد «من» فاضي — اكتب بريدك الموثّق كمُرسل في Brevo في خانة بريد «من» الأول وبعدين احفظ، المفتاح لوحده مش كفاية", emailConfigured: false, vapidConfigured: false };
+        return { ok: false, error: "بريد «من» فاضي — اكتب بريدك الموثّق كمُرسل في Brevo في خانة بريد «من» الأول وبعدين احفظ، المفتاح لوحده مش كفاية", ...notConfigured };
       }
       const values = {
         id: 1,
@@ -1499,6 +1710,8 @@ export const Actions = {
         emailApiKey,
         vapidPublicKey,
         vapidPrivateKey,
+        fcmProjectId,
+        fcmServiceAccountJson,
         updatedAt: new Date(),
       };
       await db
@@ -1514,6 +1727,8 @@ export const Actions = {
             emailApiKey: values.emailApiKey,
             vapidPublicKey: values.vapidPublicKey,
             vapidPrivateKey: values.vapidPrivateKey,
+            fcmProjectId: values.fcmProjectId,
+            fcmServiceAccountJson: values.fcmServiceAccountJson,
             updatedAt: values.updatedAt,
           },
         });
@@ -1524,6 +1739,7 @@ export const Actions = {
         error: "",
         emailConfigured: values.emailFrom !== "" && values.emailApiKey !== "",
         vapidConfigured: keys.publicKey !== "" && keys.privateKey !== "",
+        fcmConfigured: fcmConfigured(values),
       };
     },
   }),
@@ -1625,6 +1841,85 @@ export const Actions = {
       await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.endpoint, args.endpoint));
       ctx.invalidateQueries();
       return { ok: true, error: "" };
+    },
+  }),
+
+  registerFcmToken: defineAction({
+    description: "Stores (or refreshes) the Firebase Cloud Messaging registration token of the caller's Android app installation, obtained by the native shell via the Capacitor PushNotifications plugin, so the server can push admin chick messages to that device through FCM while the app is closed. The token is linked to the signed-in account when a session token is given, otherwise to the guest scope; re-registering the same token just refreshes its account link.",
+    request: z.object({
+      token: z.string().max(200).default(""),
+      fcmToken: z.string().trim().min(1).max(500),
+      platform: z.string().trim().max(20).default("android"),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
+      const db = ctx.db<typeof schema>();
+      const accountId = await accountIdForToken(ctx, args.token);
+      const now = new Date();
+      await db
+        .insert(schema.fcmTokens)
+        .values({ accountId, token: args.fcmToken, platform: args.platform || "android", createdAt: now, updatedAt: now })
+        .onConflictDoUpdate({
+          target: schema.fcmTokens.token,
+          set: { accountId, platform: args.platform || "android", updatedAt: now },
+        });
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  unregisterFcmToken: defineAction({
+    description: "Removes a previously stored FCM device token, e.g. when the user turns notifications off in the Android shell or signs out and the shell reports a token reset.",
+    request: z.object({ fcmToken: z.string().trim().min(1).max(500) }),
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.fcmTokens).where(eq(schema.fcmTokens.token, args.fcmToken));
+      ctx.invalidateQueries();
+      return { ok: true, error: "" };
+    },
+  }),
+
+  sendTestFcm: defineAction({
+    description: "Admin-only: sends a real Firebase Cloud Messaging test notification from this server to every registered Android device token using the owner's stored Firebase service-account key, so the owner can verify closed-app FCM delivery to the APK end to end. Dead tokens (UNREGISTERED) are pruned; the response reports how many were delivered, pruned, and failed. When the Firebase link is not configured yet, the error says exactly that. The service-account key is read server-side only and never leaves the server.",
+    request: z.object({
+      adminToken: z.string().min(1).max(200),
+      title: z.string().trim().max(120).default(""),
+      body: z.string().trim().max(300).default(""),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string(), sent: z.number(), removed: z.number(), failed: z.number(), total: z.number() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string; sent: number; removed: number; failed: number; total: number }> {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      const cfg = await publishConfigValues(db);
+      const zero = { sent: 0, removed: 0, failed: 0, total: 0 };
+      if (!fcmConfigured(cfg)) {
+        return { ok: false, error: "ربط Firebase لسه مش مهيّأ عند الخادم: حط معرّف المشروع ومحتوى ملف حساب الخدمة في كارت FCM اللي فوق واحفظ إعدادات النشر الأول", ...zero };
+      }
+      const rows = await db.select().from(schema.fcmTokens);
+      if (rows.length === 0) {
+        return { ok: false, error: "مفيش أي جهاز APK سجّل توكن FCM لسه — التوكن بيتسجّل لوحده أول ما نسخة الـAPK اللي فيها ربط Firebase تتثبّت وتتفتح على جهاز ويتوافق على إذن الإشعارات", ...zero };
+      }
+      try {
+        const result = await sendFcmToAll(
+          db,
+          cfg,
+          args.title || "سيهدين — إشعار FCM تجريبي 🔔",
+          args.body || "تمام! إشعارات «سيهدين» وصلت لجهازك من الخادم عبر Firebase والتطبيق مقفول 🌿",
+        );
+        if (!result) return { ok: false, error: "ربط Firebase لسه مش مهيّأ عند الخادم", ...zero };
+        if (result.removed > 0) ctx.invalidateQueries();
+        return {
+          ok: result.sent > 0,
+          error: result.sent > 0 ? "" : "‏FCM ما أكّدش استلام أي إشعار — راجع إن ملف حساب الخدمة بتاع نفس مشروع Firebase اللي التطبيق مربوط بيه، وحاول مرة أخرى",
+          sent: result.sent,
+          removed: result.removed,
+          failed: result.failed,
+          total: result.total,
+        };
+      } catch {
+        return { ok: false, error: "تعذّر الاتصال بخدمات جوجل من الخادم دلوقتي — راجع إن ملف حساب الخدمة سليم ولسه صالحًا، وحاول مرة أخرى", ...zero };
+      }
     },
   }),
 
@@ -1761,6 +2056,7 @@ export const Actions = {
       await db.delete(schema.blocks).where(eq(schema.blocks.blockedAccountId, accountId));
       await db.delete(schema.appNotifications).where(eq(schema.appNotifications.accountId, accountId));
       await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.accountId, accountId));
+      await db.delete(schema.fcmTokens).where(eq(schema.fcmTokens.accountId, accountId));
       await db.delete(schema.sessions).where(eq(schema.sessions.accountId, accountId));
       await db.delete(schema.accounts).where(eq(schema.accounts.id, accountId));
       ctx.invalidateQueries();

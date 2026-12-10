@@ -237,6 +237,14 @@ export const publishConfig = sqliteTable("publish_config", {
   emailApiKey: text("email_api_key").notNull().default(""), // مفتاح API لخدمة الإيميل (Resend) — سرّ خادمي لا يُرسل لأي عميل أبدًا
   vapidPublicKey: text("vapid_public_key").notNull().default(""), // مفتاح VAPID العام لاشتراكات Web Push
   vapidPrivateKey: text("vapid_private_key").notNull().default(""), // مفتاح VAPID الخاص — سرّ خادمي صرف زي مفتاح الإيميل: بيوقّع إشعارات Web Push من الخادم بس، وممنوع يرجع في أي رد لأي عميل
+  // ربط مشروع Firebase بتاع المالك لإشعارات FCM الحقيقية لغلاف الـAPK (رسائل
+  // الكتكوت توصل والتطبيق مقفول): fcm_project_id معرّف مشروع Firebase،
+  // وfcm_service_account_json محتوى ملف مفتاح حساب الخدمة (JSON كامل) اللي
+  // المالك بينزّله من Firebase Console — سرّ خادمي صرف زيه زي مفتاح الإيميل:
+  // بيتحفظ هنا وبيُستخدم من الخادم بس في إصدار رموز OAuth2 لإرسال FCM،
+  // وممنوع يرجع في أي رد لأي عميل (الحالة العامة بترجع fcm_configured بس).
+  fcmProjectId: text("fcm_project_id").notNull().default(""),
+  fcmServiceAccountJson: text("fcm_service_account_json").notNull().default(""),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -252,6 +260,24 @@ export const pushSubscriptions = sqliteTable("push_subscriptions", {
   p256dh: text("p256dh").notNull().default(""),
   auth: text("auth").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// توكنات أجهزة FCM: كل تثبيت لغلاف الـAPK بياخد توكن تسجيل من Firebase
+// Cloud Messaging أول ما يفتح (بعد إذن الإشعارات) وبيسجّله هنا، والخادم بيبعت
+// بيه إشعارات رسائل الكتكوت (وأي دفع مستقبلي) للأجهزة والتطبيق مقفول.
+// التوكن فريد لكل تثبيت، وبيتربط بحساب المستخدم لو مسجّل دخوله (والضيف = 0).
+// التوكنات اللي FCM بيرد إنها ميتة (UNREGISTERED) بتتشال من الإرسال.
+export const fcmTokens = sqliteTable("fcm_tokens", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  accountId: integer("account_id").notNull().default(GUEST_ACCOUNT_ID),
+  token: text("token").notNull().unique(),
+  platform: text("platform").notNull().default("android"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
 });
