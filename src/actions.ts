@@ -400,6 +400,7 @@ async function sendWebPush(
   sub: { endpoint: string; p256dh: string; auth: string },
   payload: string,
   keys: { publicKey: string; privateKey: string },
+  urgency: "normal" | "high" = "normal",
 ): Promise<"sent" | "gone" | "failed"> {
   try {
     const jwt = await vapidJwt(sub.endpoint, keys.publicKey, keys.privateKey);
@@ -411,7 +412,7 @@ async function sendWebPush(
         "Content-Encoding": "aes128gcm",
         "Content-Type": "application/octet-stream",
         TTL: "86400",
-        Urgency: "normal",
+        Urgency: urgency,
       },
       body,
       signal: AbortSignal.timeout(20000),
@@ -421,6 +422,65 @@ async function sendWebPush(
   } catch {
     return "failed";
   }
+}
+
+// رسالة الإدارة الحالية («رسائل الكتكوت») جوه محتوى الإدارة: استخراج آمن بيقبل
+// بس نصًّا غير فاضي ووقت إرسال موجب، وأي شكل تاني بيترجم لـ«مفيش رسالة».
+type AdminBroadcast = { text: string; sentAt: number };
+function parseAdminBroadcast(adminJson: string): AdminBroadcast | null {
+  try {
+    const parsed: unknown = JSON.parse(adminJson);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const raw = (parsed as Record<string, unknown>).broadcast;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const b = raw as Record<string, unknown>;
+    if (typeof b.text !== "string" || b.text.trim() === "") return null;
+    if (typeof b.sentAt !== "number" || !Number.isFinite(b.sentAt) || b.sentAt <= 0) return null;
+    return { text: b.text, sentAt: b.sentAt };
+  } catch {
+    return null;
+  }
+}
+
+// إرسال حمولة Push لكل الاشتراكات المحفوظة بالتوازي (مش بالتتابع) عشان رسالة
+// الإدارة توصل لكل الأجهزة في نفس اللحظة تقريبًا، مع حذف الاشتراكات الميتة.
+async function sendPushToAll(
+  db: AdminDb,
+  payload: string,
+  keys: { publicKey: string; privateKey: string },
+  urgency: "normal" | "high" = "normal",
+): Promise<{ sent: number; removed: number; failed: number; total: number }> {
+  const subs = await db.select().from(schema.pushSubscriptions);
+  const results = await Promise.all(subs.map(async (sub) => ({ sub, result: await sendWebPush(sub, payload, keys, urgency) })));
+  let sent = 0;
+  let removed = 0;
+  let failed = 0;
+  for (const { sub, result } of results) {
+    if (result === "sent") sent++;
+    else if (result === "gone") {
+      removed++;
+      await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.endpoint, sub.endpoint));
+    } else failed++;
+  }
+  return { sent, removed, failed, total: subs.length };
+}
+
+// دفع فوري لرسالة إدارة جديدة لكل أجهزة الويب المشتركة في Push: بيتنادى من
+// حفظ محتوى الإدارة لما الرسالة تتغيّر فعلًا، وبأولوية عالية عشان خدمة الدفع
+// تسلّمها بسرعة والتطبيق مقفول. لو مفاتيح VAPID مش كاملة أو مفيش اشتراكات،
+// بيخلّص بهدوء — الرسالة نفسها محفوظة وهتوصل من استطلاع التطبيق المفتوح.
+async function pushAdminBroadcast(db: AdminDb, broadcast: AdminBroadcast): Promise<void> {
+  try {
+    const cfg = await publishConfigValues(db);
+    const keys = resolveVapidKeys(cfg);
+    if (!keys.publicKey || !keys.privateKey) return;
+    const payload = JSON.stringify({
+      title: "رسالة جديدة 📨",
+      body: broadcast.text.slice(0, 300),
+      tag: `broadcast-${broadcast.sentAt}`,
+    });
+    await sendPushToAll(db, payload, keys, "high");
+  } catch { /* الدفع تحسين سرعة بس: فشله ما يبوّظش حفظ الرسالة */ }
 }
 
 function isValidBirthDate(value: string): boolean {
@@ -579,7 +639,21 @@ function stripTafsirHtml(html: string): string {
     .trim();
 }
 
+const adminBroadcastResponse = z.object({
+  broadcast: z.object({ text: z.string(), sentAt: z.number() }).nullable(),
+});
+
 export const Actions = {
+  getAdminBroadcast: defineAction({
+    description: "Returns only the current admin broadcast message (the chick message) from the shared admin content, so open clients can poll it every few seconds and show a new message within seconds instead of waiting for the next app launch.",
+    request: z.object({}),
+    response: adminBroadcastResponse,
+    async handler(ctx): Promise<z.infer<typeof adminBroadcastResponse>> {
+      const db = ctx.db<typeof schema>();
+      return { broadcast: parseAdminBroadcast(await readAdminJsonRaw(db)) };
+    },
+  }),
+
   getUserData: defineAction({
     description: "Returns the favorites, preferences, and reading progress of the account owning the session token (or the guest scope when there is no valid token), plus the shared admin content.",
     request: z.object({ token: z.string().max(200).default("") }),
@@ -727,9 +801,16 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       // محتوى الإدارة عام لصاحب التطبيق: يُحفظ دائمًا في النطاق المشترك (الضيف = 0)،
       // وأي بصمة كلمة مرور قديمة جوه المحتوى الوارد بتتشال قبل الحفظ
+      const previousBroadcast = parseAdminBroadcast(await readAdminJsonRaw(db));
       const { json } = stripAdminPasswordHash(args.adminJson);
       await writeAdminJsonRaw(db, json);
       ctx.invalidateQueries();
+      // رسالة كتكوت جديدة (نص أو وقت إرسال مختلف) بتتدفع فورًا لكل أجهزة الويب
+      // المشتركة في Push بأولوية عالية، فتوصل والتطبيق مقفول بدل ما تستنى فتحه
+      const nextBroadcast = parseAdminBroadcast(json);
+      if (nextBroadcast && (previousBroadcast?.sentAt !== nextBroadcast.sentAt || previousBroadcast?.text !== nextBroadcast.text)) {
+        await pushAdminBroadcast(db, nextBroadcast);
+      }
       return { ok: true };
     },
   }),
@@ -1498,17 +1579,7 @@ export const Actions = {
         title: args.title || "سيهدين — إشعار تجريبي 🔔",
         body: args.body || "تمام! إشعارات «سيهدين» وصلت لك من الخادم والتطبيق مقفول 🌿",
       });
-      let sent = 0;
-      let removed = 0;
-      let failed = 0;
-      for (const sub of subs) {
-        const result = await sendWebPush(sub, payload, keys);
-        if (result === "sent") sent++;
-        else if (result === "gone") {
-          removed++;
-          await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.endpoint, sub.endpoint));
-        } else failed++;
-      }
+      const { sent, removed, failed } = await sendPushToAll(db, payload, keys);
       if (removed > 0) ctx.invalidateQueries();
       return {
         ok: sent > 0,
