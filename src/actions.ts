@@ -228,13 +228,42 @@ async function publishConfigValues(db: AdminDb): Promise<typeof PUBLISH_DEFAULTS
   };
 }
 
-// إرسال إيميل حقيقي عبر واجهة Resend (https://api.resend.com/emails) بمفتاح
-// المالك المحفوظ خادميًا. بيرجع true بس لو المزوّد أكّد الاستلام (HTTP 2xx)؛
-// أي غياب للتهيئة أو فشل في الشبكة/المزوّد بيرجع false والاستعادة بترجع لعرض
-// الكود على الشاشة زي ما كانت، من غير ما تضيع على المستخدم.
-async function sendEmailViaProvider(cfg: typeof PUBLISH_DEFAULTS, to: string, subject: string, text: string): Promise<boolean> {
-  if (!cfg.emailFrom || !cfg.emailApiKey) return false;
+// إرسال إيميل حقيقي بمفتاح المالك المحفوظ خادميًا. الخدمة المختارة لسيهدين
+// هي Brevo (اتقررت ١٠ ديسمبر ٢٠٢٦): خطتها المجانية ٣٠٠ إيميل يوميًا للأبد
+// من غير بطاقة ائتمان، وبتسمح بالإرسال لأي مستلم بمجرد توثيق بريد المُرسل
+// نفسه (المُرسل بيأكّد بريده بضغطة على رابط بيوصله) — من غير دومين خاص.
+// Resend اترفضت كخدمة أساسية لأنها من غير دومين موثّق بتقيّد الإرسال على
+// بريد صاحب حسابها بس، ووائل ما عندوش دومين. المزوّد بيتحدد من شكل المفتاح
+// المحفوظ نفسه: مفتاح Brevo بيبدأ بـ «xkeysib-» فبيتبعت عبر واجهة Brevo
+// (https://api.brevo.com/v3/smtp/email بترويسة api-key)، وأي مفتاح تاني
+// بيتبعت عبر واجهة Resend (https://api.resend.com/emails بـ Bearer) زي ما
+// كان، فأي تهيئة قديمة بتفضل شغالة. النتيجة فيها تفصيلة فشل آمنة (حالة
+// HTTP ونص رد المزوّد المختصر — من غير المفتاح أبدًا) عشان زر الإيميل
+// التجريبي في مركز النشر يقدر يقول للمالك المشكلة فين بالظبط.
+type EmailSendResult = { ok: boolean; detail: string };
+async function sendEmailViaProviderDetailed(cfg: typeof PUBLISH_DEFAULTS, to: string, subject: string, text: string): Promise<EmailSendResult> {
+  if (!cfg.emailFrom || !cfg.emailApiKey) return { ok: false, detail: "خدمة الإيميل لسه مش مهيّأة" };
   try {
+    if (cfg.emailApiKey.startsWith("xkeysib-")) {
+      const res = await fetch("https://api.brevo.com/v3/smtp/email", {
+        method: "POST",
+        headers: {
+          "api-key": cfg.emailApiKey,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          sender: { name: "سيهدين", email: cfg.emailFrom },
+          to: [{ email: to }],
+          subject,
+          textContent: text,
+        }),
+        signal: AbortSignal.timeout(20000),
+      });
+      if (res.ok) return { ok: true, detail: "" };
+      const body = (await res.text().catch(() => "")).slice(0, 300);
+      return { ok: false, detail: `Brevo ردّت بحالة ${res.status}${body ? `: ${body}` : ""}` };
+    }
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
       headers: {
@@ -244,10 +273,15 @@ async function sendEmailViaProvider(cfg: typeof PUBLISH_DEFAULTS, to: string, su
       body: JSON.stringify({ from: cfg.emailFrom, to: [to], subject, text }),
       signal: AbortSignal.timeout(20000),
     });
-    return res.ok;
+    if (res.ok) return { ok: true, detail: "" };
+    const body = (await res.text().catch(() => "")).slice(0, 300);
+    return { ok: false, detail: `Resend ردّت بحالة ${res.status}${body ? `: ${body}` : ""}` };
   } catch {
-    return false;
+    return { ok: false, detail: "تعذّر الاتصال بخدمة الإيميل" };
   }
+}
+async function sendEmailViaProvider(cfg: typeof PUBLISH_DEFAULTS, to: string, subject: string, text: string): Promise<boolean> {
+  return (await sendEmailViaProviderDetailed(cfg, to, subject, text)).ok;
 }
 
 // ---------- إشعارات Web Push الحقيقية (RFC 8291 + VAPID RFC 8292) ----------
@@ -1356,14 +1390,33 @@ export const Actions = {
       const prev = await publishConfigValues(db);
       const emailApiKey = args.clearEmailKey ? "" : args.emailApiKey !== "" ? args.emailApiKey : prev.emailApiKey;
       const vapidPrivateKey = args.clearVapidKey ? "" : args.vapidPrivateKey !== "" ? args.vapidPrivateKey : prev.vapidPrivateKey;
+      // مفتاح جديد قصير جدًا = لصق ما اكتملش (مفاتيح Brevo وResend الحقيقية
+      // أطول من كده بكتير) — بنرفضه برسالة واضحة بدل ما يتحفظ ويبان بعدين
+      // إن الخدمة «مش مهيّأة» من غير سبب مفهوم.
+      if (!args.clearEmailKey && args.emailApiKey !== "" && args.emailApiKey.length < 20) {
+        return { ok: false, error: "المفتاح اللي في الخانة قصير جدًا — شكله ما اتلصقش كامل. انسخ مفتاح Brevo كله (بيبدأ بـ xkeysib- وطويل) والصقه من جديد وبعدين احفظ", emailConfigured: false, vapidConfigured: false };
+      }
+      // الحقول الفاضية في طلب الحفظ ما تمسحش المحفوظ قبلها: بريد «من» ومفتاح
+      // VAPID العام بيتحفظوا زي المفاتيح السرية بالظبط (فاضي = خليه زي ما هو).
+      // قبل كده بريد «من» كان بيتمسح لأي حفظ يوصل فاضي — وده اللي حصل فعليًا:
+      // المالك شاف بريده كنص إرشادي (placeholder) فافتكر الخانة مليانة، والحفظ
+      // وصل الخادم ببريد فاضي والمفتاح ما كانش في الخانة أصلًا، فاتحفظ الفراغ
+      // «بنجاح» وفضلت الخدمة مش مهيّأة من غير ما حد ينبّهه.
+      const emailFrom = args.emailFrom !== "" ? args.emailFrom : prev.emailFrom;
+      const vapidPublicKey = args.vapidPublicKey !== "" ? args.vapidPublicKey : prev.vapidPublicKey;
+      // مفتاح من غير بريد «من» مالوش معنى: بنوقف الحفظ برسالة صريحة بدل ما
+      // يعدّي ويفضل emailConfigured راجع false من غير تفسير.
+      if (emailApiKey !== "" && emailFrom === "") {
+        return { ok: false, error: "بريد «من» فاضي — اكتب بريدك الموثّق كمُرسل في Brevo في خانة بريد «من» الأول وبعدين احفظ، المفتاح لوحده مش كفاية", emailConfigured: false, vapidConfigured: false };
+      }
       const values = {
         id: 1,
         publicUrl: args.publicUrl,
         packageName: args.packageName || PUBLISH_DEFAULTS.packageName,
         sha256Fingerprint: args.sha256Fingerprint,
-        emailFrom: args.emailFrom,
+        emailFrom,
         emailApiKey,
-        vapidPublicKey: args.vapidPublicKey,
+        vapidPublicKey,
         vapidPrivateKey,
         updatedAt: new Date(),
       };
@@ -1395,7 +1448,7 @@ export const Actions = {
   }),
 
   sendTestEmail: defineAction({
-    description: "Admin-only: sends a real test email through the configured email provider (Resend) so the owner can verify the publishing email setup end to end before relying on it for password-recovery codes.",
+    description: "Admin-only: sends a real test email through the configured email provider (Brevo when the stored key starts with xkeysib-, otherwise Resend) so the owner can verify the publishing email setup end to end before relying on it for password-recovery codes. A provider failure returns its HTTP status and short response body (never the API key) so the owner can see exactly what went wrong.",
     request: z.object({
       adminToken: z.string().min(1).max(200),
       to: z.string().trim().toLowerCase().email().max(254),
@@ -1408,15 +1461,15 @@ export const Actions = {
       if (!cfg.emailFrom || !cfg.emailApiKey) {
         return { ok: false, error: "خدمة الإيميل لسه مش مهيّأة: احفظ بريد «من» ومفتاح API الأول" };
       }
-      const sent = await sendEmailViaProvider(
+      const result = await sendEmailViaProviderDetailed(
         cfg,
         args.to,
         "سيهدين — إيميل تجريبي ✉️",
         "أهلًا بيك في «سيهدين» 🌿\n\nده إيميل تجريبي من إعدادات النشر عشان تتأكد إن خدمة الإيميل الحقيقي شغالة.\nمن دلوقتي أكواد استعادة كلمة المرور هتوصل للمستخدمين على بريدهم بنفس الطريقة.\n\n— فريق سيهدين",
       );
-      return sent
+      return result.ok
         ? { ok: true, error: "" }
-        : { ok: false, error: "المزوّد ما أكّدش الإرسال — راجع بريد «من» (لازم يكون موثّقًا عند المزوّد) والمفتاح، وحاول مرة أخرى" };
+        : { ok: false, error: `المزوّد ما أكّدش الإرسال (${result.detail}) — راجع بريد «من» (لازم يكون موثّقًا عند المزوّد) والمفتاح، وحاول مرة أخرى` };
     },
   }),
 
@@ -1505,7 +1558,7 @@ export const Actions = {
   }),
 
   requestPasswordReset: defineAction({
-    description: "Starts the «نسيت كلمة المرور» flow: verifies the account's email and registered birth date, then issues a 6-digit reset code (only its PBKDF2 hash is stored, expiring in 30 minutes). When the owner has configured the real email service in the publishing settings, the code is emailed to the account's address and the response carries sentByEmail:true with an empty code; otherwise the code is returned so the app can show it on screen as before.",
+    description: "Starts the «نسيت كلمة المرور» flow: verifies the account's email and registered birth date, then issues a 6-digit reset code (only its PBKDF2 hash is stored, expiring in 30 minutes). When the owner has configured the real email service (Brevo) in the publishing settings, the code is emailed to the account's address and is NEVER returned to the client (sentByEmail:true, empty code); if that send fails, the request fails with an Arabic error and the undelivered code is discarded instead of being shown on screen. Only while no email service is configured at all does the code come back for the legacy on-screen display, so recovery keeps working until the owner finishes the Brevo setup.",
     request: z.object({
       email: z.string().trim().toLowerCase().email().max(254),
       birthDate: z.string().max(10),
@@ -1531,20 +1584,28 @@ export const Actions = {
           target: schema.passwordResets.accountId,
           set: { codeHash, expiresAt: new Date(now.getTime() + 30 * 60 * 1000), attempts: 0, createdAt: now },
         });
-      // الإيميل الحقيقي (خطوة الـAPK): لو المالك هيّأ خدمة الإيميل في إعدادات
-      // النشر، الكود بيتبعت على بريد الحساب نفسه ومش بيرجع للعميل خالص؛ ولو
-      // الخدمة مش مهيّأة أو الإرسال فشل، الكود بيرجع وبيظهر على الشاشة زي ما كان.
+      // الإيميل الحقيقي (خدمة Brevo): لو المالك هيّأ خدمة الإيميل في إعدادات
+      // النشر، الكود بيتبعت على بريد الحساب نفسه ومش بيرجع للعميل خالص —
+      // ولو الإرسال فشل والخدمة مهيّأة، الطلب بيفشل برسالة واضحة والكود
+      // اللي ما اتبعتش بيتلغي، فالكود مش بيظهر على الشاشة أبدًا طول ما
+      // الخدمة مهيّأة. عرض الكود على الشاشة بيحصل بس طول ما لسه مفيش أي
+      // خدمة إيميل مهيّأة أصلًا، عشان الاستعادة ما تقفش على حد لحد ما
+      // المالك يكمّل خطوات Brevo ويحط المفتاح.
       const cfg = await publishConfigValues(db);
-      let sentByEmail = false;
       if (cfg.emailFrom !== "" && cfg.emailApiKey !== "") {
-        sentByEmail = await sendEmailViaProvider(
+        const sentByEmail = await sendEmailViaProvider(
           cfg,
           row.email,
           "سيهدين — كود استعادة كلمة المرور 🔐",
           `أهلًا بيك في «سيهدين» 🌿\n\nكود استعادة كلمة المرور بتاعك هو: ${code}\n\nالكود صالح ٣٠ دقيقة وبيتلغي بعد أول استخدام. لو ما طلبتش الاستعادة دي، تجاهل الرسالة دي وحسابك زي ما هو.\n\n— فريق سيهدين`,
         );
+        if (!sentByEmail) {
+          await db.delete(schema.passwordResets).where(eq(schema.passwordResets.accountId, row.id));
+          return fail("خدمة الإيميل مهيّأة لكن تعذّر إرسال الكود على بريدك دلوقتي — حاول مرة أخرى بعد شوية، ولو فضلت المشكلة كلّم الدعم");
+        }
+        return { ok: true, error: "", code: "", sentByEmail: true };
       }
-      return { ok: true, error: "", code: sentByEmail ? "" : code, sentByEmail };
+      return { ok: true, error: "", code, sentByEmail: false };
     },
   }),
 
