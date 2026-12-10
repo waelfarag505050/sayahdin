@@ -193,15 +193,22 @@ async function requireAdmin(ctx: Ctx, token: string): Promise<void> {
 // في أي response — ردود الأفعال بترجع حالة «مهيّأ/مش مهيّأ» بس.
 type PublishConfigRow = typeof schema.publishConfig.$inferSelect;
 const PUBLISH_DEFAULTS = {
-  // رابط نسخة الويب/الخادم العام اللي نشره المالك فعليًا على Cloady (٩ ديسمبر
-  // ٢٠٢٦) واتحقق منه حيًّا: ده الافتراضي اللي بيظهر في خانة «رابط نسخة
+  // رابط نسخة الويب/الخادم العام اللي نشره المالك فعليًا على Cloady (١٠ ديسمبر
+  // ٢٠٢٦ — الخدمة أُعيد إنشاؤها بالتخزين الدائم على /var/data فاتغيّر الرابط)
+  // واتحقق منه حيًّا: ده الافتراضي اللي بيظهر في خانة «رابط نسخة
   // الويب/الخادم» في مركز النشر لحد ما المالك يحفظ رابطًا تاني من الإدارة.
   publicUrl: "https://sayahdin-s2o4oerx-waelfarag505050.cloady.io",
   packageName: "com.sayahdin.app",
   sha256Fingerprint: "",
   emailFrom: "",
   emailApiKey: "",
-  vapidPublicKey: "",
+  // مفتاح VAPID العام الحقيقي اللي اتولّد لتطبيق «سيهدين» (١٠ ديسمبر ٢٠٢٦):
+  // المفتاح العام مش سرّ — هو اللي المتصفحات بتستخدمه في الاشتراك — فبيتحط
+  // افتراضيًا هنا عشان يظهر في «إعدادات النشر» ويشتغل الاشتراك على أي خادم
+  // من غير خطوة يدوية. المفتاح الخاص المقابل له مش في الكود أبدًا: بيتحفظ
+  // خادميًا بس (حقل vapid_private_key أو متغير البيئة VAPID_PRIVATE_KEY).
+  vapidPublicKey: "BBcV7fu9mYanNeEQEaelYKg_sk62gQ8pied6sLIB20HBBC-zURF33Nl-EmRqpsr8c2VQunTsKNkMwQ1-_wAAnoo",
+  vapidPrivateKey: "",
 };
 async function publishConfigRow(db: AdminDb): Promise<PublishConfigRow | null> {
   const rows = await db.select().from(schema.publishConfig).where(eq(schema.publishConfig.id, 1));
@@ -216,7 +223,8 @@ async function publishConfigValues(db: AdminDb): Promise<typeof PUBLISH_DEFAULTS
     sha256Fingerprint: row.sha256Fingerprint,
     emailFrom: row.emailFrom,
     emailApiKey: row.emailApiKey,
-    vapidPublicKey: row.vapidPublicKey,
+    vapidPublicKey: row.vapidPublicKey || PUBLISH_DEFAULTS.vapidPublicKey,
+    vapidPrivateKey: row.vapidPrivateKey,
   };
 }
 
@@ -239,6 +247,145 @@ async function sendEmailViaProvider(cfg: typeof PUBLISH_DEFAULTS, to: string, su
     return res.ok;
   } catch {
     return false;
+  }
+}
+
+// ---------- إشعارات Web Push الحقيقية (RFC 8291 + VAPID RFC 8292) ----------
+// الإرسال بيتم من الخادم نفسه: توقيع VAPID بـ ES256 على JWT، وتشفير الحمولة
+// بـ aes128gcm (ECDH P-256 + HKDF-SHA256 + AES-128-GCM) — كله بـ WebCrypto
+// المدمجة، من غير أي مكتبة خارجية. مفاتيح VAPID بتتاخد من إعدادات النشر:
+// العام من الإعداد أو الافتراضي المولّد للتطبيق، والخاص من الحقل الخادمي
+// اللي مش بيرجع لأي عميل أبدًا. وعلى خادم النشر المستقل، متغير البيئة
+// VAPID_PRIVATE_KEY عند الاستضافة بيتحقن في نفس الإعدادات وقت تشغيل
+// الخادم (في server.ts) فالأفعال بتقرأ من مصدر واحد دايمًا.
+function resolveVapidKeys(cfg: typeof PUBLISH_DEFAULTS): { publicKey: string; privateKey: string } {
+  return {
+    publicKey: cfg.vapidPublicKey,
+    privateKey: cfg.vapidPrivateKey,
+  };
+}
+
+function b64urlToBytes(value: string): Uint8Array {
+  const b64 = value.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+  const bin = atob(padded);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function bytesToB64url(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function hmacSha256(key: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
+  const k = await crypto.subtle.importKey("raw", key, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return new Uint8Array(await crypto.subtle.sign("HMAC", k, data));
+}
+
+async function hkdfExpand(prk: Uint8Array, info: Uint8Array, length: number): Promise<Uint8Array> {
+  const out = new Uint8Array(length);
+  let prev: Uint8Array = new Uint8Array(0);
+  let offset = 0;
+  let counter = 1;
+  while (offset < length) {
+    const data = new Uint8Array(prev.length + info.length + 1);
+    data.set(prev, 0);
+    data.set(info, prev.length);
+    data[data.length - 1] = counter;
+    prev = await hmacSha256(prk, data);
+    out.set(prev.subarray(0, Math.min(prev.length, length - offset)), offset);
+    offset += prev.length;
+    counter++;
+  }
+  return out;
+}
+
+function concatBytes(...parts: Uint8Array[]): Uint8Array {
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of parts) { out.set(p, offset); offset += p.length; }
+  return out;
+}
+
+// توقيع VAPID: JWT بـ ES256 جمهوره أصل خادم الدفع بتاع الاشتراك نفسه.
+async function vapidJwt(endpoint: string, publicKey: string, privateKey: string): Promise<string> {
+  const pub = b64urlToBytes(publicKey);
+  if (pub.length !== 65 || pub[0] !== 4) throw new Error("مفتاح VAPID العام شكله مش سليم");
+  const jwk = {
+    kty: "EC",
+    crv: "P-256",
+    x: bytesToB64url(pub.subarray(1, 33)),
+    y: bytesToB64url(pub.subarray(33, 65)),
+    d: bytesToB64url(b64urlToBytes(privateKey)),
+  };
+  const key = await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+  const header = bytesToB64url(new TextEncoder().encode(JSON.stringify({ typ: "JWT", alg: "ES256" })));
+  const aud = new URL(endpoint).origin;
+  const payload = bytesToB64url(new TextEncoder().encode(JSON.stringify({
+    aud,
+    exp: Math.floor(Date.now() / 1000) + 12 * 60 * 60,
+    sub: "mailto:Waelfarag251996@gmail.com",
+  })));
+  const signingInput = `${header}.${payload}`;
+  const sig = new Uint8Array(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, key, new TextEncoder().encode(signingInput)));
+  return `${signingInput}.${bytesToB64url(sig)}`;
+}
+
+// تشفير حمولة الإشعار لمفتاح الاشتراك (p256dh + auth) بصيغة aes128gcm.
+async function encryptPushPayload(payload: string, p256dh: string, auth: string): Promise<Uint8Array> {
+  const uaPublic = b64urlToBytes(p256dh);
+  const authSecret = b64urlToBytes(auth);
+  if (uaPublic.length !== 65 || authSecret.length < 16) throw new Error("بيانات تشفير الاشتراك ناقصة");
+  const uaKey = await crypto.subtle.importKey("raw", uaPublic, { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const ephemeral = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  const asPublic = new Uint8Array(await crypto.subtle.exportKey("raw", ephemeral.publicKey));
+  const ecdhSecret = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: uaKey }, ephemeral.privateKey, 256));
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const prkKey = await hmacSha256(authSecret, ecdhSecret);
+  const keyInfo = concatBytes(new TextEncoder().encode("WebPush: info\0"), uaPublic, asPublic);
+  const ikm = await hkdfExpand(prkKey, keyInfo, 32);
+  const prk = await hmacSha256(salt, ikm);
+  const cek = await hkdfExpand(prk, new TextEncoder().encode("Content-Encoding: aes128gcm\0"), 16);
+  const nonce = await hkdfExpand(prk, new TextEncoder().encode("Content-Encoding: nonce\0"), 12);
+  // سجل واحد أخير: الحمولة + بايت الحشو الختامي 0x02
+  const plaintext = concatBytes(new TextEncoder().encode(payload), new Uint8Array([2]));
+  const aesKey = await crypto.subtle.importKey("raw", cek, { name: "AES-GCM" }, false, ["encrypt"]);
+  const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce, tagLength: 128 }, aesKey, plaintext));
+  const rs = new Uint8Array(4);
+  new DataView(rs.buffer).setUint32(0, 4096);
+  return concatBytes(salt, rs, new Uint8Array([asPublic.length]), asPublic, ciphertext);
+}
+
+// إرسال إشعار واحد لاشتراك واحد. النتيجة: sent نجح (2xx)، gone الاشتراك
+// ميت (404/410 من خدمة الدفع — يتحذف)، failed فشل مؤقت أو دائم تاني.
+async function sendWebPush(
+  sub: { endpoint: string; p256dh: string; auth: string },
+  payload: string,
+  keys: { publicKey: string; privateKey: string },
+): Promise<"sent" | "gone" | "failed"> {
+  try {
+    const jwt = await vapidJwt(sub.endpoint, keys.publicKey, keys.privateKey);
+    const body = await encryptPushPayload(payload, sub.p256dh, sub.auth);
+    const res = await fetch(sub.endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: `vapid t=${jwt}, k=${keys.publicKey}`,
+        "Content-Encoding": "aes128gcm",
+        "Content-Type": "application/octet-stream",
+        TTL: "86400",
+        Urgency: "normal",
+      },
+      body,
+      signal: AbortSignal.timeout(20000),
+    });
+    if (res.status === 404 || res.status === 410) return "gone";
+    return res.ok ? "sent" : "failed";
+  } catch {
+    return "failed";
   }
 }
 
@@ -1158,26 +1305,29 @@ export const Actions = {
       emailConfigured: z.boolean(),
       emailFrom: z.string(),
       vapidPublicKey: z.string(),
+      vapidConfigured: z.boolean(),
       pushSubscriptions: z.number(),
     }),
     async handler(ctx) {
       const db = ctx.db<typeof schema>();
       const cfg = await publishConfigValues(db);
       const subs = await db.select().from(schema.pushSubscriptions);
+      const keys = resolveVapidKeys(cfg);
       return {
         publicUrl: cfg.publicUrl,
         packageName: cfg.packageName,
         sha256Fingerprint: cfg.sha256Fingerprint,
         emailConfigured: cfg.emailFrom !== "" && cfg.emailApiKey !== "",
         emailFrom: cfg.emailFrom,
-        vapidPublicKey: cfg.vapidPublicKey,
+        vapidPublicKey: keys.publicKey,
+        vapidConfigured: keys.publicKey !== "" && keys.privateKey !== "",
         pushSubscriptions: subs.length,
       };
     },
   }),
 
   savePublishConfig: defineAction({
-    description: "Admin-only: saves the Android-publishing configuration (public URL, package name, signing fingerprint, email sender, VAPID public key, and optionally the email provider API key). The API key is stored server-side only and is never returned to any client; an empty emailApiKey keeps the previously saved key unless clearEmailKey is set.",
+    description: "Admin-only: saves the Android-publishing configuration (public URL, package name, signing fingerprint, email sender, VAPID public key, and optionally the email provider API key and the VAPID private key). Both keys are stored server-side only and are never returned to any client; an empty key keeps the previously saved one unless its clear flag is set.",
     request: z.object({
       adminToken: z.string().min(1).max(200),
       publicUrl: z.string().trim().max(500).default(""),
@@ -1187,22 +1337,25 @@ export const Actions = {
       emailApiKey: z.string().trim().max(500).default(""),
       clearEmailKey: z.boolean().default(false),
       vapidPublicKey: z.string().trim().max(500).default(""),
+      vapidPrivateKey: z.string().trim().max(500).default(""),
+      clearVapidKey: z.boolean().default(false),
     }),
-    response: z.object({ ok: z.boolean(), error: z.string(), emailConfigured: z.boolean() }),
-    async handler(ctx, args): Promise<{ ok: boolean; error: string; emailConfigured: boolean }> {
+    response: z.object({ ok: z.boolean(), error: z.string(), emailConfigured: z.boolean(), vapidConfigured: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string; emailConfigured: boolean; vapidConfigured: boolean }> {
       await requireAdmin(ctx, args.adminToken);
       const db = ctx.db<typeof schema>();
       if (args.publicUrl && !/^https:\/\/.+/i.test(args.publicUrl)) {
-        return { ok: false, error: "الرابط العام لازم يبدأ بـ https://", emailConfigured: false };
+        return { ok: false, error: "الرابط العام لازم يبدأ بـ https://", emailConfigured: false, vapidConfigured: false };
       }
       if (args.packageName && !/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/i.test(args.packageName)) {
-        return { ok: false, error: "اسم الحزمة شكله مش سليم — مثال: com.sayahdin.app", emailConfigured: false };
+        return { ok: false, error: "اسم الحزمة شكله مش سليم — مثال: com.sayahdin.app", emailConfigured: false, vapidConfigured: false };
       }
       if (args.emailFrom && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(args.emailFrom)) {
-        return { ok: false, error: "بريد «من» شكله مش سليم — اكتبه بصيغة name@example.com", emailConfigured: false };
+        return { ok: false, error: "بريد «من» شكله مش سليم — اكتبه بصيغة name@example.com", emailConfigured: false, vapidConfigured: false };
       }
       const prev = await publishConfigValues(db);
       const emailApiKey = args.clearEmailKey ? "" : args.emailApiKey !== "" ? args.emailApiKey : prev.emailApiKey;
+      const vapidPrivateKey = args.clearVapidKey ? "" : args.vapidPrivateKey !== "" ? args.vapidPrivateKey : prev.vapidPrivateKey;
       const values = {
         id: 1,
         publicUrl: args.publicUrl,
@@ -1211,6 +1364,7 @@ export const Actions = {
         emailFrom: args.emailFrom,
         emailApiKey,
         vapidPublicKey: args.vapidPublicKey,
+        vapidPrivateKey,
         updatedAt: new Date(),
       };
       await db
@@ -1225,11 +1379,18 @@ export const Actions = {
             emailFrom: values.emailFrom,
             emailApiKey: values.emailApiKey,
             vapidPublicKey: values.vapidPublicKey,
+            vapidPrivateKey: values.vapidPrivateKey,
             updatedAt: values.updatedAt,
           },
         });
       ctx.invalidateQueries();
-      return { ok: true, error: "", emailConfigured: values.emailFrom !== "" && values.emailApiKey !== "" };
+      const keys = resolveVapidKeys(values);
+      return {
+        ok: true,
+        error: "",
+        emailConfigured: values.emailFrom !== "" && values.emailApiKey !== "",
+        vapidConfigured: keys.publicKey !== "" && keys.privateKey !== "",
+      };
     },
   }),
 
@@ -1256,6 +1417,54 @@ export const Actions = {
       return sent
         ? { ok: true, error: "" }
         : { ok: false, error: "المزوّد ما أكّدش الإرسال — راجع بريد «من» (لازم يكون موثّقًا عند المزوّد) والمفتاح، وحاول مرة أخرى" };
+    },
+  }),
+
+  sendTestPush: defineAction({
+    description: "Admin-only: sends a real Web Push test notification from this server to every stored push subscription using the configured VAPID key pair, so the owner can verify closed-app push delivery end to end. Dead subscriptions (404/410 from the push service) are pruned; the response reports how many were delivered, pruned, and failed. The VAPID private key is read server-side only (environment variable or the stored publishing secret) and never leaves the server.",
+    request: z.object({
+      adminToken: z.string().min(1).max(200),
+      title: z.string().trim().max(120).default(""),
+      body: z.string().trim().max(300).default(""),
+    }),
+    response: z.object({ ok: z.boolean(), error: z.string(), sent: z.number(), removed: z.number(), failed: z.number(), total: z.number() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string; sent: number; removed: number; failed: number; total: number }> {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      const cfg = await publishConfigValues(db);
+      const keys = resolveVapidKeys(cfg);
+      const zero = { sent: 0, removed: 0, failed: 0, total: 0 };
+      if (!keys.publicKey || !keys.privateKey) {
+        return { ok: false, error: "مفاتيح VAPID لسه مش كاملة عند الخادم: المفتاح الخاص مش محفوظ — حطه في إعدادات النشر أو في متغير البيئة VAPID_PRIVATE_KEY عند الاستضافة", ...zero };
+      }
+      const subs = await db.select().from(schema.pushSubscriptions);
+      if (subs.length === 0) {
+        return { ok: false, error: "مفيش أي جهاز مشترك في إشعارات Push لسه — فعّل الاشتراك من جهاز الأول من كارت إشعارات Push اللي فوق", ...zero };
+      }
+      const payload = JSON.stringify({
+        title: args.title || "سيهدين — إشعار تجريبي 🔔",
+        body: args.body || "تمام! إشعارات «سيهدين» وصلت لك من الخادم والتطبيق مقفول 🌿",
+      });
+      let sent = 0;
+      let removed = 0;
+      let failed = 0;
+      for (const sub of subs) {
+        const result = await sendWebPush(sub, payload, keys);
+        if (result === "sent") sent++;
+        else if (result === "gone") {
+          removed++;
+          await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.endpoint, sub.endpoint));
+        } else failed++;
+      }
+      if (removed > 0) ctx.invalidateQueries();
+      return {
+        ok: sent > 0,
+        error: sent > 0 ? "" : "خدمات الدفع ما أكّدتش استلام أي إشعار — راجع إن المفتاح الخاص محفوظ صح وحاول مرة أخرى",
+        sent,
+        removed,
+        failed,
+        total: subs.length,
+      };
     },
   }),
 

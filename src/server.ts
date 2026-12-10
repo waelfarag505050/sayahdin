@@ -15,7 +15,9 @@
 // - ‎GET /health‎ بيرد ‎{ ok: true }‎ (مسار فحص الصحة في ‎render.yaml‎).
 //
 // متغيرات البيئة: ‎PORT‎ (المنفذ — Render بيحطه بنفسه)، ‎DATA_DIR‎ (مجلد البيانات
-// الدائمة، الافتراضي ‎./data‎ محليًا و‎/var/data‎ في Docker/Render).
+// الدائمة، الافتراضي ‎./data‎ محليًا و‎/var/data‎ في Docker/Render)،
+// و‎VAPID_PRIVATE_KEY‎ (مفتاح إشعارات Web Push الخاص — سرّ خادمي اختياري
+// هنا أو في إعدادات النشر جوه التطبيق، والأولوية لهذا المتغير).
 import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { existsSync, mkdirSync, readdirSync } from "node:fs";
@@ -65,6 +67,37 @@ if (!tableExists("favorites")) {
   } catch (e) {
     sqlite.exec("ROLLBACK");
     throw e;
+  }
+}
+
+// ترقيع أعمدة لقواعد قائمة أصلًا: الهجرات فوق بتشتغل على القواعد الفاضية بس،
+// فأي عمود جديد بيتحط هنا بفحص وجوده الأول (idempotent — آمن كل تشغيل).
+if (tableExists("publish_config")) {
+  const cols = sqlite.query("PRAGMA table_info(publish_config)").all() as { name: string }[];
+  if (!cols.some((c) => c.name === "vapid_private_key")) {
+    sqlite.exec("ALTER TABLE publish_config ADD COLUMN vapid_private_key text DEFAULT '' NOT NULL");
+    console.log("[sayahdin] column patch applied: publish_config.vapid_private_key");
+  }
+
+  // حقن مفاتيح VAPID من بيئة الاستضافة: لو VAPID_PRIVATE_KEY (أو العام)
+  // محطوط في متغيرات بيئة الخدمة، بيتحفظ في صف إعدادات النشر وقت التشغيل
+  // عشان الأفعال تقرأ المفاتيح من مصدر واحد (قاعدة البيانات) — والمفتاح
+  // الخاص نفسه مش بيتلجّ ولا بيظهر في أي رد.
+  const envVapidPrivate = (process.env.VAPID_PRIVATE_KEY ?? "").trim();
+  const envVapidPublic = (process.env.VAPID_PUBLIC_KEY ?? "").trim();
+  if (envVapidPrivate || envVapidPublic) {
+    const now = Date.now();
+    sqlite
+      .query(
+        `INSERT INTO publish_config (id, public_url, package_name, sha256_fingerprint, email_from, email_api_key, vapid_public_key, vapid_private_key, updated_at)
+         VALUES (1, '', 'com.sayahdin.app', '', '', '', ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           vapid_public_key = CASE WHEN excluded.vapid_public_key <> '' THEN excluded.vapid_public_key ELSE publish_config.vapid_public_key END,
+           vapid_private_key = CASE WHEN excluded.vapid_private_key <> '' THEN excluded.vapid_private_key ELSE publish_config.vapid_private_key END,
+           updated_at = excluded.updated_at`,
+      )
+      .run(envVapidPublic, envVapidPrivate, now);
+    console.log("[sayahdin] VAPID keys seeded from environment");
   }
 }
 
@@ -185,6 +218,45 @@ function serveFile(path: string, req: Request): Response {
   return new Response(file, { headers });
 }
 
+// ---------- الـ Service Worker (بيتقدّم على ‎/sw.js‎ من جذر الدومين) ----------
+const SERVICE_WORKER_SOURCE = `// Service Worker لتطبيق «سيهدين» — بيتحط في جذر دومين التطبيق (نفس مستوى الصفحة الرئيسية).
+// شغلتين: (١) تخزين مؤقت يخلي التطبيق يفتح من غير نت بعد أول زيارة،
+// (٢) استقبال إشعارات Push وعرضها والتطبيق مقفول، والدوسة عليها تفتح التطبيق.
+const CACHE = "sayahdin-v1";
+self.addEventListener("install", (e) => { self.skipWaiting(); });
+self.addEventListener("activate", (e) => { e.waitUntil(self.clients.claim()); });
+self.addEventListener("fetch", (e) => {
+  if (e.request.method !== "GET") return;
+  e.respondWith(
+    caches.open(CACHE).then(async (cache) => {
+      try {
+        const fresh = await fetch(e.request);
+        if (new URL(e.request.url).origin === location.origin) cache.put(e.request, fresh.clone());
+        return fresh;
+      } catch {
+        const cached = await cache.match(e.request);
+        if (cached) return cached;
+        throw new Error("offline");
+      }
+    })
+  );
+});
+self.addEventListener("push", (e) => {
+  let data = { title: "سيهدين", body: "" };
+  try { if (e.data) data = { ...data, ...e.data.json() }; } catch { /* نص عادي */ }
+  e.waitUntil(self.registration.showNotification(data.title, {
+    body: data.body, dir: "rtl", lang: "ar-EG", icon: "/icons/icon-192.png", badge: "/icons/icon-192.png",
+  }));
+});
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  e.waitUntil(self.clients.matchAll({ type: "window" }).then((list) => {
+    if (list.length) return list[0].focus();
+    return self.clients.openWindow("/");
+  }));
+});
+`;
+
 // ---------- خادم HTTP ----------
 const server = Bun.serve({
   port: PORT,
@@ -196,6 +268,20 @@ const server = Bun.serve({
 
     if (path === "/health") {
       return Response.json({ ok: true, app: "sayahdin" });
+    }
+
+    // الـ Service Worker من الخادم نفسه على جذر الدومين: لازم يكون متاحًا على
+    // ‎/sw.js‎ عشان اشتراك Web Push يشتغل على نسخة الويب العامة حتى لو حزمة
+    // الويب المرفوعة ما فيهاش الملف — ومصدره مطابق لملف sw.js اللي بيولّده
+    // مركز النشر جوه التطبيق.
+    if (path === "/sw.js" && req.method === "GET") {
+      return new Response(SERVICE_WORKER_SOURCE, {
+        headers: {
+          "Content-Type": "text/javascript; charset=utf-8",
+          "Cache-Control": "no-cache",
+          "Service-Worker-Allowed": "/",
+        },
+      });
     }
 
     // أفعال التطبيق: ‎POST /actions‎ (وكمان ‎/actions/‎ بأي شرطة أخيرة)

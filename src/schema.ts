@@ -235,7 +235,8 @@ export const publishConfig = sqliteTable("publish_config", {
   sha256Fingerprint: text("sha256_fingerprint").notNull().default(""), // بصمة SHA-256 لشهادة توقيع التطبيق (لملف assetlinks.json)
   emailFrom: text("email_from").notNull().default(""), // عنوان «من» لرسائل خدمة الإيميل (لازم يكون موثّقًا عند المزوّد)
   emailApiKey: text("email_api_key").notNull().default(""), // مفتاح API لخدمة الإيميل (Resend) — سرّ خادمي لا يُرسل لأي عميل أبدًا
-  vapidPublicKey: text("vapid_public_key").notNull().default(""), // مفتاح VAPID العام لاشتراكات Web Push (الخاص بيتحط في خادم الإرسال وقت النشر)
+  vapidPublicKey: text("vapid_public_key").notNull().default(""), // مفتاح VAPID العام لاشتراكات Web Push
+  vapidPrivateKey: text("vapid_private_key").notNull().default(""), // مفتاح VAPID الخاص — سرّ خادمي صرف زي مفتاح الإيميل: بيوقّع إشعارات Web Push من الخادم بس، وممنوع يرجع في أي رد لأي عميل
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
