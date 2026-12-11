@@ -234,7 +234,7 @@ export const publishConfig = sqliteTable("publish_config", {
   packageName: text("package_name").notNull().default("com.sayahdin.app"), // معرّف حزمة الأندرويد في ملفات النشر المولّدة
   sha256Fingerprint: text("sha256_fingerprint").notNull().default(""), // بصمة SHA-256 لشهادة توقيع التطبيق (لملف assetlinks.json)
   emailFrom: text("email_from").notNull().default(""), // عنوان «من» لرسائل خدمة الإيميل (لازم يكون موثّقًا عند المزوّد)
-  emailApiKey: text("email_api_key").notNull().default(""), // مفتاح API لخدمة الإيميل (Resend) — سرّ خادمي لا يُرسل لأي عميل أبدًا
+  emailApiKey: text("email_api_key").notNull().default(""), // مفتاح API لخدمة الإيميل (Brevo — بيبدأ بـ xkeysib-؛ والخادم بيوجّه أي مفتاح تاني لواجهة Resend) — سرّ خادمي لا يُرسل لأي عميل أبدًا
   vapidPublicKey: text("vapid_public_key").notNull().default(""), // مفتاح VAPID العام لاشتراكات Web Push
   vapidPrivateKey: text("vapid_private_key").notNull().default(""), // مفتاح VAPID الخاص — سرّ خادمي صرف زي مفتاح الإيميل: بيوقّع إشعارات Web Push من الخادم بس، وممنوع يرجع في أي رد لأي عميل
   // ربط مشروع Firebase بتاع المالك لإشعارات FCM الحقيقية لغلاف الـAPK (رسائل
@@ -278,6 +278,23 @@ export const fcmTokens = sqliteTable("fcm_tokens", {
     .notNull()
     .$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// تقارير الأعطال: لما التطبيق يقع أو يرمي خطأ غير متوقع عند أي مستخدم، العميل
+// بيبعت تقريرًا تلقائيًا هنا (رسالة الخطأ وسياقه وإصدار التطبيق والجهاز) من غير
+// ما المستخدم يبلّغ، والإدارة بتشوف التقارير من مجلد «تقارير الأعطال» في لوحة
+// التحكم. account_id هو صاحب الجهاز لو مسجّل (٠ = ضيف)، والتقارير بتتمسح من
+// الإدارة بعد مراجعتها.
+export const crashReports = sqliteTable("crash_reports", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  accountId: integer("account_id").notNull().default(GUEST_ACCOUNT_ID),
+  message: text("message").notNull().default(""),
+  stack: text("stack").notNull().default(""),
+  appVersion: text("app_version").notNull().default(""),
+  platform: text("platform").notNull().default(""), // native (غلاف الـAPK) أو web + وصف الجهاز/المتصفح المختصر
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
 });

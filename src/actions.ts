@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "./sdk";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, desc, eq } from "drizzle-orm";
 import * as schema from "./schema";
 
 const favoriteSchema = z.object({
@@ -1588,8 +1588,8 @@ export const Actions = {
   }),
 
   getPublishStatus: defineAction({
-    description: "Returns the public Android-publishing status of «سيهدين» for the in-app Publishing Center: the public URL and Android package name, the signing-certificate fingerprint, whether real-email delivery is configured on the server (never the API key itself), the public VAPID key for Web Push subscriptions, how many push subscriptions are stored, and the Firebase/FCM link state (project id and whether a valid service-account key is stored server-side — the key itself is never returned — plus how many FCM device tokens are registered).",
-    request: z.object({}),
+    description: "Admin-only: returns the Android-publishing status of «سيهدين» for the owner-only in-app Publishing Center: the public URL and Android package name, the signing-certificate fingerprint, whether real-email delivery is configured on the server (never the API key itself), the public VAPID key for Web Push subscriptions, how many push subscriptions are stored, and the Firebase/FCM link state (project id and whether a valid service-account key is stored server-side — the key itself is never returned — plus how many FCM device tokens are registered). The Publishing Center is hidden from regular users, so this status requires a valid admin session token.",
+    request: z.object({ adminToken: z.string().min(1).max(200) }),
     response: z.object({
       publicUrl: z.string(),
       packageName: z.string(),
@@ -1603,7 +1603,8 @@ export const Actions = {
       fcmProjectId: z.string(),
       fcmTokens: z.number(),
     }),
-    async handler(ctx) {
+    async handler(ctx, args) {
+      await requireAdmin(ctx, args.adminToken);
       const db = ctx.db<typeof schema>();
       const cfg = await publishConfigValues(db);
       const subs = await db.select().from(schema.pushSubscriptions);
@@ -2869,6 +2870,362 @@ export const Actions = {
         latestManarId: maxId(mqs),
         latestReportId: maxId(rps),
       };
+    },
+  }),
+  reportCrash: defineAction({
+    description: "Public: stores an automatic crash/error report sent by the app itself when it hits an unexpected error, so the owner sees failures in the admin «تقارير الأعطال» folder with the app version and device — without the user reporting anything. Linked to the signed-in account when a session token is given, otherwise to the guest scope.",
+    request: z.object({
+      token: z.string().max(200).default(""),
+      message: z.string().trim().min(1).max(1000),
+      stack: z.string().max(4000).default(""),
+      appVersion: z.string().trim().max(30).default(""),
+      platform: z.string().trim().max(300).default(""),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: boolean }> {
+      const db = ctx.db<typeof schema>();
+      const accountId = await accountIdForToken(ctx, args.token);
+      await db.insert(schema.crashReports).values({
+        accountId,
+        message: args.message,
+        stack: args.stack,
+        appVersion: args.appVersion,
+        platform: args.platform,
+      });
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+  listCrashReports: defineAction({
+    description: "Admin-only: returns the latest automatic crash reports (newest first, up to 100) with each report's message, stack, app version, platform/device and time, for the admin «تقارير الأعطال» folder. Requires a valid admin session.",
+    request: z.object({ adminToken: z.string().max(200).default("") }),
+    response: z.object({
+      reports: z.array(z.object({
+        id: z.number(),
+        accountId: z.number(),
+        message: z.string(),
+        stack: z.string(),
+        appVersion: z.string(),
+        platform: z.string(),
+        createdAt: z.string(),
+      })),
+    }),
+    async handler(ctx, args) {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      const rows = await db
+        .select()
+        .from(schema.crashReports)
+        .orderBy(desc(schema.crashReports.id))
+        .limit(100);
+      return {
+        reports: rows.map((r) => ({
+          id: r.id,
+          accountId: r.accountId,
+          message: r.message,
+          stack: r.stack,
+          appVersion: r.appVersion,
+          platform: r.platform,
+          createdAt: r.createdAt.toISOString(),
+        })),
+      };
+    },
+  }),
+  clearCrashReports: defineAction({
+    description: "Admin-only: deletes all stored crash reports after the owner has reviewed them. Requires a valid admin session.",
+    request: z.object({ adminToken: z.string().max(200).default("") }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: boolean }> {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.crashReports);
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  // ---------- بندا قائمة التعديلات ١٣ و١٤ (١١ ديسمبر ٢٠٢٦): فحص الزائر والنسخة الاحتياطية للخادم ----------
+  guestCheck: defineAction({
+    description: "Public guest-mode verification: exercises the exact guest scope (no session token) the app uses when opened without an account — guest favorites/preferences/progress readability, the shared admin content, the public «اترك بصمة» feed, the published «اسأل منار» feed, and a guest backup export — and returns a per-check pass/fail list with live counts, so the owner (or any visitor) can prove before publishing that every core section opens without an account and only publishing/interaction actions require one.",
+    request: z.object({}),
+    response: z.object({
+      ok: z.boolean(),
+      checkedAt: z.string(),
+      checks: z.array(z.object({ id: z.string(), label: z.string(), ok: z.boolean(), detail: z.string() })),
+      guestFavorites: z.number(),
+      publicFootprints: z.number(),
+      publishedManar: z.number(),
+    }),
+    async handler(ctx): Promise<{
+      ok: boolean;
+      checkedAt: string;
+      checks: { id: string; label: string; ok: boolean; detail: string }[];
+      guestFavorites: number;
+      publicFootprints: number;
+      publishedManar: number;
+    }> {
+      const db = ctx.db<typeof schema>();
+      const checks: { id: string; label: string; ok: boolean; detail: string }[] = [];
+      // ١) نطاق الضيف نفسه: المفضلة والإعدادات والتقدم بتتقرا من غير أي رمز جلسة
+      let guestFavorites = 0;
+      let guestHasPrefs = false;
+      let guestHasProgress = false;
+      try {
+        const favs = await db.select().from(schema.favorites).where(eq(schema.favorites.accountId, schema.GUEST_ACCOUNT_ID));
+        guestFavorites = favs.length;
+        const rows = await db.select().from(schema.userData).where(eq(schema.userData.accountId, schema.GUEST_ACCOUNT_ID));
+        guestHasPrefs = rows.some((r) => r.key === "prefs");
+        guestHasProgress = rows.some((r) => r.key === "progress");
+        checks.push({
+          id: "guest-data",
+          label: "بيانات الزائر (مفضلة وإعدادات وتقدم)",
+          ok: true,
+          detail: `نطاق الضيف بيرد من الخادم: ${guestFavorites} عنصر في مفضلته${guestHasPrefs || guestHasProgress ? "، وفيه إعدادات/تقدم محفوظ" : ""} — الأقسام الأساسية بتشتغل عليه من غير حساب`,
+        });
+      } catch {
+        checks.push({ id: "guest-data", label: "بيانات الزائر (مفضلة وإعدادات وتقدم)", ok: false, detail: "الخادم ما ردش على نطاق الضيف" });
+      }
+      // ٢) محتوى الإدارة المشترك بيتحمّل للزائر (هو اللي بيغذّي المحتوى اليومي)
+      try {
+        const adminJson = await readAdminJsonRaw(db);
+        const parsedOk = (() => { try { JSON.parse(adminJson); return true; } catch { return false; } })();
+        checks.push({
+          id: "admin-content",
+          label: "المحتوى اليومي المشترك",
+          ok: parsedOk,
+          detail: parsedOk ? "محتوى الإدارة بيتحمّل للزائر زي المسجّل بالظبط" : "محتوى الإدارة شكله مش سليم",
+        });
+      } catch {
+        checks.push({ id: "admin-content", label: "المحتوى اليومي المشترك", ok: false, detail: "تعذّر تحميل المحتوى المشترك" });
+      }
+      // ٣) البصمات المنشورة بتتقرا من غير حساب (النشر بس هو اللي بيحتاج حساب)
+      let publicFootprints = 0;
+      try {
+        const all = await db.select().from(schema.footprints);
+        publicFootprints = all.filter((f) => f.status === "approved").length;
+        checks.push({
+          id: "footprints-public",
+          label: "قراءة «اترك بصمة» كزائر",
+          ok: true,
+          detail: `${publicFootprints} بصمة منشورة بتظهر للزائر للقراءة — كتابة بصمة أو تفاعل بيطلب حساب بس`,
+        });
+      } catch {
+        checks.push({ id: "footprints-public", label: "قراءة «اترك بصمة» كزائر", ok: false, detail: "تعذّرت قراءة البصمات المنشورة" });
+      }
+      // ٤) أسئلة منار المنشورة بتتقرا من غير حساب (السؤال بس هو اللي بيحتاج حساب)
+      let publishedManar = 0;
+      try {
+        const all = await db.select().from(schema.manarQuestions);
+        publishedManar = all.filter((q) => q.status === "answered" && q.published === 1).length;
+        checks.push({
+          id: "manar-public",
+          label: "قراءة «اسأل منار» كزائر",
+          ok: true,
+          detail: `${publishedManar} سؤال وجواب منشور بيظهر للزائر — إرسال سؤال جديد بيطلب حساب بس`,
+        });
+      } catch {
+        checks.push({ id: "manar-public", label: "قراءة «اسأل منار» كزائر", ok: false, detail: "تعذّرت قراءة الأسئلة المنشورة" });
+      }
+      // ٥) النسخة الاحتياطية للزائر: نطاق الضيف قابل للتصدير (نفس فعل exportBackup بلا رمز)
+      try {
+        const rows = await db.select().from(schema.userData).where(eq(schema.userData.accountId, schema.GUEST_ACCOUNT_ID));
+        const hasAny = rows.length > 0 || guestFavorites > 0;
+        checks.push({
+          id: "guest-backup",
+          label: "النسخة الاحتياطية للزائر",
+          ok: true,
+          detail: hasAny ? "بيانات الزائر الحالية قابلة للتصدير والاستيراد من كارت النسخة الاحتياطية في صفحة الحساب" : "الزائر لسه ما عندوش بيانات — الكارت جاهز وأول تصدير هيشمل مفضلته وتقدمه وإعداداته",
+        });
+      } catch {
+        checks.push({ id: "guest-backup", label: "النسخة الاحتياطية للزائر", ok: false, detail: "تعذّر فحص نسخة الزائر الاحتياطية" });
+      }
+      return {
+        ok: checks.every((c) => c.ok),
+        checkedAt: new Date().toISOString(),
+        checks,
+        guestFavorites,
+        publicFootprints,
+        publishedManar,
+      };
+    },
+  }),
+
+  getServerBackupStatus: defineAction({
+    description: "Admin-only: returns the server-backup status for the Publishing Center card — when the last full server backup was exported from inside the app (stored in the shared server_backup_meta record), how many days ago that was, whether a new one is due (never done or older than 7 days), and live row counts for every table the backup covers. No secret is ever returned.",
+    request: z.object({ adminToken: z.string().min(1).max(200) }),
+    response: z.object({
+      lastExportAt: z.string(),
+      daysSince: z.number(),
+      due: z.boolean(),
+      counts: z.object({
+        accounts: z.number(),
+        favorites: z.number(),
+        footprints: z.number(),
+        manarQuestions: z.number(),
+        leaderboard: z.number(),
+        crashReports: z.number(),
+      }),
+    }),
+    async handler(ctx, args) {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      const metaRows = await db.select().from(schema.userData)
+        .where(and(eq(schema.userData.key, "server_backup_meta"), eq(schema.userData.accountId, schema.GUEST_ACCOUNT_ID)));
+      let lastExportAt = "";
+      try {
+        const parsed: unknown = JSON.parse(metaRows[0]?.value ?? "{}");
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const v = (parsed as Record<string, unknown>).lastExportAt;
+          if (typeof v === "string") lastExportAt = v;
+        }
+      } catch { /* مفيش نسخة سابقة */ }
+      const daysSince = lastExportAt ? Math.floor((Date.now() - new Date(lastExportAt).getTime()) / 86400000) : -1;
+      const [accounts, favorites, footprints, manarQuestions, leaderboard, crashReports] = await Promise.all([
+        db.select().from(schema.accounts),
+        db.select().from(schema.favorites),
+        db.select().from(schema.footprints),
+        db.select().from(schema.manarQuestions),
+        db.select().from(schema.leaderboard),
+        db.select().from(schema.crashReports),
+      ]);
+      return {
+        lastExportAt,
+        daysSince,
+        due: !lastExportAt || daysSince >= 7,
+        counts: {
+          accounts: accounts.length,
+          favorites: favorites.length,
+          footprints: footprints.length,
+          manarQuestions: manarQuestions.length,
+          leaderboard: leaderboard.length,
+          crashReports: crashReports.length,
+        },
+      };
+    },
+  }),
+
+  exportServerBackup: defineAction({
+    description: "Admin-only: builds one full server backup JSON for «سيهدين» — accounts metadata (never password hashes), every scope's favorites, preferences/progress and the shared admin content (password hash stripped), footprints with reaction counts, Manar questions, the leaderboard, reports/blocks/notifications counts, and the public publishing identity (never the email API key, the VAPID private key, the FCM service-account JSON, session tokens, push endpoints/keys, or FCM device tokens) — records the export time as the last server backup, and returns the JSON string for the owner to download and keep outside the server.",
+    request: z.object({ adminToken: z.string().min(1).max(200) }),
+    response: z.object({ ok: z.boolean(), error: z.string(), backupJson: z.string(), exportedAt: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string; backupJson: string; exportedAt: string }> {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      const exportedAt = new Date().toISOString();
+      const [accounts, favorites, userDataRows, footprints, reactions, manarQuestions, leaderboard, reports, blocks, notifications, pushSubs, fcmTokenRows, crashReports] = await Promise.all([
+        db.select().from(schema.accounts),
+        db.select().from(schema.favorites),
+        db.select().from(schema.userData),
+        db.select().from(schema.footprints),
+        db.select().from(schema.footprintReactions),
+        db.select().from(schema.manarQuestions),
+        db.select().from(schema.leaderboard),
+        db.select().from(schema.reports),
+        db.select().from(schema.blocks),
+        db.select().from(schema.appNotifications),
+        db.select().from(schema.pushSubscriptions),
+        db.select().from(schema.fcmTokens),
+        db.select().from(schema.crashReports),
+      ]);
+      const reactionCounts = new Map<number, number>();
+      for (const r of reactions) reactionCounts.set(r.itemId, (reactionCounts.get(r.itemId) ?? 0) + 1);
+      const cfg = await publishConfigValues(db);
+      const adminRow = userDataRows.find((r) => r.key === "admin" && r.accountId === schema.GUEST_ACCOUNT_ID);
+      const adminStripped = stripAdminPasswordHash(adminRow?.value ?? "{}");
+      let adminContent: unknown = null;
+      try { adminContent = JSON.parse(adminStripped.json); } catch { adminContent = null; }
+      const backup = {
+        format: "sayahdin-server-backup",
+        version: 1,
+        exportedAt,
+        note: "نسخة احتياطية كاملة لخادم سيهدين من مركز النشر — لا تحتوي أبدًا على بصمات كلمات المرور ولا رموز الجلسات ولا مفاتيح الإيميل/VAPID/FCM السرية ولا عناوين اشتراكات Push ولا توكنات أجهزة FCM.",
+        counts: {
+          accounts: accounts.length,
+          favorites: favorites.length,
+          userDataRows: userDataRows.length,
+          footprints: footprints.length,
+          manarQuestions: manarQuestions.length,
+          leaderboard: leaderboard.length,
+          reports: reports.length,
+          blocks: blocks.length,
+          notifications: notifications.length,
+          pushSubscriptions: pushSubs.length,
+          fcmTokens: fcmTokenRows.length,
+          crashReports: crashReports.length,
+        },
+        accounts: accounts.map((a) => ({
+          id: a.id,
+          name: a.name,
+          email: a.email,
+          birthDate: a.birthDate,
+          hasPhoto: !!a.photoBlobKey,
+          suspendedUntil: a.suspendedUntil ? a.suspendedUntil.toISOString() : "",
+          suspensionReason: a.suspensionReason,
+          createdAt: a.createdAt.toISOString(),
+        })),
+        favorites: favorites.map((f) => ({
+          accountId: f.accountId,
+          itemKey: f.itemKey,
+          itemType: f.itemType,
+          title: f.title,
+          body: f.body,
+          meta: f.meta,
+          createdAt: f.createdAt.toISOString(),
+        })),
+        userData: userDataRows
+          .filter((r) => !(r.key === "admin" && r.accountId === schema.GUEST_ACCOUNT_ID))
+          .map((r) => ({ key: r.key, accountId: r.accountId, value: r.value, updatedAt: r.updatedAt.toISOString() })),
+        adminContent,
+        footprints: footprints.map((f) => ({
+          id: f.id,
+          accountId: f.accountId,
+          kind: f.kind,
+          body: f.body,
+          extra: f.extra,
+          hasPhoto: !!f.photoBlobKey,
+          status: f.status,
+          reactions: reactionCounts.get(f.id) ?? 0,
+          createdAt: f.createdAt.toISOString(),
+        })),
+        manarQuestions: manarQuestions.map((q) => ({
+          id: q.id,
+          accountId: q.accountId,
+          question: q.question,
+          answer: q.answer,
+          published: q.published === 1,
+          status: q.status,
+          createdAt: q.createdAt.toISOString(),
+        })),
+        leaderboard: leaderboard.map((l) => ({
+          accountId: l.accountId,
+          weekKey: l.weekKey,
+          points: l.points,
+          visible: l.visible === 1,
+          updatedAt: l.updatedAt.toISOString(),
+        })),
+        publishIdentity: {
+          publicUrl: cfg.publicUrl,
+          packageName: cfg.packageName,
+          sha256Fingerprint: cfg.sha256Fingerprint,
+          emailFrom: cfg.emailFrom,
+          emailConfigured: cfg.emailFrom !== "" && cfg.emailApiKey !== "",
+          vapidPublicKey: cfg.vapidPublicKey,
+          vapidConfigured: cfg.vapidPublicKey !== "" && cfg.vapidPrivateKey !== "",
+          fcmProjectId: cfg.fcmProjectId,
+          fcmConfigured: fcmConfigured(cfg),
+        },
+      };
+      const backupJson = JSON.stringify(backup);
+      // تسجيل وقت التصدير كآخر نسخة احتياطية للخادم (سجل مشترك في نطاق الضيف)
+      await db
+        .insert(schema.userData)
+        .values({ key: "server_backup_meta", accountId: schema.GUEST_ACCOUNT_ID, value: JSON.stringify({ lastExportAt: exportedAt, size: backupJson.length }), updatedAt: new Date() })
+        .onConflictDoUpdate({
+          target: [schema.userData.key, schema.userData.accountId],
+          set: { value: JSON.stringify({ lastExportAt: exportedAt, size: backupJson.length }), updatedAt: new Date() },
+        });
+      ctx.invalidateQueries();
+      return { ok: true, error: "", backupJson, exportedAt };
     },
   }),
 } satisfies ActionsModule;

@@ -163,6 +163,19 @@ sqlite.exec(`CREATE TABLE IF NOT EXISTS fcm_tokens (
 )`);
 sqlite.exec("CREATE UNIQUE INDEX IF NOT EXISTS fcm_tokens_token_unique ON fcm_tokens (token)");
 
+// جدول تقارير الأعطال (هجرة 0017): نفس الترقيع الآمن للقواعد القائمة —
+// بيتعمل هنا لو مش موجود عشان أفعال reportCrash/listCrashReports تشتغل
+// على قاعدة Cloady الحالية من غير إعادة إنشاء.
+sqlite.exec(`CREATE TABLE IF NOT EXISTS crash_reports (
+  id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
+  account_id integer DEFAULT 0 NOT NULL,
+  message text DEFAULT '' NOT NULL,
+  stack text DEFAULT '' NOT NULL,
+  app_version text DEFAULT '' NOT NULL,
+  platform text DEFAULT '' NOT NULL,
+  created_at integer NOT NULL
+)`);
+
 // ---------- مخزن الملفات (blobs) على القرص ----------
 function blobPath(key: string): string {
   const safe = normalize(key).replace(/^(\.\.[/\\])+/, "");
