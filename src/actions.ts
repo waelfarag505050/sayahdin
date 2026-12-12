@@ -601,6 +601,7 @@ async function sendFcmToToken(
   title: string,
   body: string,
   bubble: boolean,
+  sentAt: number,
 ): Promise<"sent" | "gone" | "failed"> {
   try {
     const res = await fetch(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(sa.projectId)}/messages:send`, {
@@ -623,6 +624,7 @@ async function sendFcmToToken(
                 title,
                 body,
                 timeout_ms: "25000",
+                sent_at: String(sentAt || 0),
               },
             }
           : {
@@ -656,13 +658,14 @@ async function sendFcmToAll(
   cfg: typeof PUBLISH_DEFAULTS,
   title: string,
   body: string,
+  sentAt = 0,
 ): Promise<{ sent: number; removed: number; failed: number; total: number } | null> {
   const sa = parseFcmServiceAccount(cfg);
   if (!sa) return null;
   const rows = await db.select().from(schema.fcmTokens);
   if (rows.length === 0) return { sent: 0, removed: 0, failed: 0, total: 0 };
   const accessToken = await fcmAccessToken(sa);
-  const results = await Promise.all(rows.map(async (row) => ({ row, result: await sendFcmToToken(sa, accessToken, row.token, title, body, supportsKatkotyBubble(row.appVersion)) })));
+  const results = await Promise.all(rows.map(async (row) => ({ row, result: await sendFcmToToken(sa, accessToken, row.token, title, body, supportsKatkotyBubble(row.appVersion), sentAt) })));
   let sent = 0;
   let removed = 0;
   let failed = 0;
@@ -682,7 +685,7 @@ async function sendFcmToAll(
 async function pushBroadcastViaFcm(db: AdminDb, broadcast: AdminBroadcast): Promise<void> {
   try {
     const cfg = await publishConfigValues(db);
-    await sendFcmToAll(db, cfg, "رسالة جديدة 📨", broadcast.text.slice(0, 300));
+    await sendFcmToAll(db, cfg, "رسالة جديدة 📨", broadcast.text.slice(0, 300), broadcast.sentAt);
   } catch { /* الدفع تحسين توصيل بس: فشله ما يبوّظش حفظ الرسالة */ }
 }
 
@@ -1938,6 +1941,7 @@ export const Actions = {
           cfg,
           args.title || "سيهدين — إشعار FCM تجريبي 🔔",
           args.body || "تمام! إشعارات «سيهدين» وصلت لجهازك من الخادم عبر Firebase والتطبيق مقفول 🌿",
+          Date.now(),
         );
         if (!result) return { ok: false, error: "ربط Firebase لسه مش مهيّأ عند الخادم", ...zero };
         if (result.removed > 0) ctx.invalidateQueries();
