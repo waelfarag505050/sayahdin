@@ -158,10 +158,20 @@ sqlite.exec(`CREATE TABLE IF NOT EXISTS fcm_tokens (
   account_id integer DEFAULT 0 NOT NULL,
   token text NOT NULL,
   platform text DEFAULT 'android' NOT NULL,
+  app_version text DEFAULT '' NOT NULL,
   created_at integer NOT NULL,
   updated_at integer NOT NULL
 )`);
 sqlite.exec("CREATE UNIQUE INDEX IF NOT EXISTS fcm_tokens_token_unique ON fcm_tokens (token)");
+// عمود إصدار التطبيق (هجرة 0018): ترقيع آمن لقواعد قائمة — من غير ما نلمس
+// الصفوف الموجودة، والصفوف القديمة بتفضل بإصدار فاضي = نسخة قديمة.
+{
+  const fcmCols = sqlite.query("PRAGMA table_info(fcm_tokens)").all() as { name: string }[];
+  if (!fcmCols.some((c) => c.name === "app_version")) {
+    sqlite.exec("ALTER TABLE fcm_tokens ADD COLUMN app_version text DEFAULT '' NOT NULL");
+    console.log("[sayahdin] column patch applied: fcm_tokens.app_version");
+  }
+}
 
 // جدول تقارير الأعطال (هجرة 0017): نفس الترقيع الآمن للقواعد القائمة —
 // بيتعمل هنا لو مش موجود عشان أفعال reportCrash/listCrashReports تشتغل

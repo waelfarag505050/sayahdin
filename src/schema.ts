@@ -274,6 +274,9 @@ export const fcmTokens = sqliteTable("fcm_tokens", {
   accountId: integer("account_id").notNull().default(GUEST_ACCOUNT_ID),
   token: text("token").notNull().unique(),
   platform: text("platform").notNull().default("android"),
+  // إصدار التطبيق اللي سجّل التوكن، بصيغة "2.6.0+22" (اسم الإصدار + رقم البناء).
+  // نص فاضي = نسخة قديمة ما بتبعتش إصدارها، فبتاخد إشعارًا عاديًا زي الأول.
+  appVersion: text("app_version").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),

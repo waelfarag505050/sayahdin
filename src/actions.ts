@@ -579,6 +579,19 @@ async function fcmAccessToken(sa: FcmServiceAccount): Promise<string> {
   return token;
 }
 
+// أقل رقم بناء (versionCode) في نسخة الـAPK اللي فيها خدمة الفقاعة الأصلية.
+// النسخ الأقدم منه بتستقبل إشعارًا عاديًا زي الأول: مش بتعرف تعرض فقاعة،
+// ورسالة data-only من غير بلوك notification مش بتظهر خالص وهي مقفولة.
+const KATKOTY_BUBBLE_MIN_BUILD = 21;
+
+// إصدار التطبيق بييجي من العميل عند تسجيل التوكن بصيغة "2.6.0+22"
+// (اسم الإصدار + رقم البناء). نص فاضي = نسخة قديمة ما بتبعتش إصدارها.
+function supportsKatkotyBubble(appVersion: string): boolean {
+  const m = /\+(\d+)\s*$/.exec((appVersion || "").trim());
+  if (!m) return false;
+  return Number(m[1]) >= KATKOTY_BUBBLE_MIN_BUILD;
+}
+
 // إرسال إشعار FCM واحد لتوكن جهاز واحد عبر HTTP v1. النتيجة: sent نجح،
 // gone التوكن ميت (التطبيق اتشال أو التوكن اتبدّل — بيتحذف)، failed غير كده.
 async function sendFcmToToken(
@@ -587,6 +600,7 @@ async function sendFcmToToken(
   token: string,
   title: string,
   body: string,
+  bubble: boolean,
 ): Promise<"sent" | "gone" | "failed"> {
   try {
     const res = await fetch(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(sa.projectId)}/messages:send`, {
@@ -596,17 +610,31 @@ async function sendFcmToToken(
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        message: {
-          token,
-          android: { priority: "HIGH", ttl: "300s" },
-          data: {
-            kind: "chick_broadcast",
-            katkoty_bubble: "1",
-            title,
-            body,
-            timeout_ms: "25000",
-          },
-        },
+        message: bubble
+          ? {
+              // نسخة فيها الفقاعة: data-only عشان التطبيق يعرض الفقاعة بنفسه
+              // والتطبيق مقفول (بلوك notification بيخلي أندرويد يعرض إشعاره
+              // بنفسه وما بيناديش كود التطبيق خالص).
+              token,
+              android: { priority: "HIGH", ttl: "300s" },
+              data: {
+                kind: "chick_broadcast",
+                katkoty_bubble: "1",
+                title,
+                body,
+                timeout_ms: "25000",
+              },
+            }
+          : {
+              // النسخ القديمة: نفس الإشعار اللي كانت بتستقبله قبل كده بالظبط.
+              token,
+              notification: { title, body },
+              android: {
+                priority: "HIGH",
+                notification: { icon: "ic_stat_icon", color: "#14532d", sound: "default" },
+              },
+              data: { kind: "chick_broadcast" },
+            },
       }),
       signal: AbortSignal.timeout(20000),
     });
@@ -634,7 +662,7 @@ async function sendFcmToAll(
   const rows = await db.select().from(schema.fcmTokens);
   if (rows.length === 0) return { sent: 0, removed: 0, failed: 0, total: 0 };
   const accessToken = await fcmAccessToken(sa);
-  const results = await Promise.all(rows.map(async (row) => ({ row, result: await sendFcmToToken(sa, accessToken, row.token, title, body) })));
+  const results = await Promise.all(rows.map(async (row) => ({ row, result: await sendFcmToToken(sa, accessToken, row.token, title, body, supportsKatkotyBubble(row.appVersion)) })));
   let sent = 0;
   let removed = 0;
   let failed = 0;
@@ -1853,6 +1881,7 @@ export const Actions = {
       token: z.string().max(200).default(""),
       fcmToken: z.string().trim().min(1).max(500),
       platform: z.string().trim().max(20).default("android"),
+      appVersion: z.string().trim().max(20).default(""),
     }),
     response: z.object({ ok: z.boolean(), error: z.string() }),
     async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
@@ -1861,10 +1890,10 @@ export const Actions = {
       const now = new Date();
       await db
         .insert(schema.fcmTokens)
-        .values({ accountId, token: args.fcmToken, platform: args.platform || "android", createdAt: now, updatedAt: now })
+        .values({ accountId, token: args.fcmToken, platform: args.platform || "android", appVersion: args.appVersion, createdAt: now, updatedAt: now })
         .onConflictDoUpdate({
           target: schema.fcmTokens.token,
-          set: { accountId, platform: args.platform || "android", updatedAt: now },
+          set: { accountId, platform: args.platform || "android", appVersion: args.appVersion, updatedAt: now },
         });
       ctx.invalidateQueries();
       return { ok: true, error: "" };
