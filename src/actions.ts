@@ -2363,6 +2363,7 @@ export const Actions = {
         published: z.boolean(),
         status: z.string(),
         createdAt: z.string(),
+        updatedAt: z.string(),
       })),
     }),
     async handler(ctx, args) {
@@ -2404,6 +2405,7 @@ export const Actions = {
           published: q.published === 1,
           status: q.status,
           createdAt: q.createdAt.toISOString(),
+          updatedAt: q.updatedAt.toISOString(),
         }));
       return { items, mine };
     },
@@ -2453,11 +2455,11 @@ export const Actions = {
   }),
 
   answerManarQuestion: defineAction({
-    description: "Admin-answers a «اسأل منار» question from the review queue: saves the answer and either publishes the Q&A for everyone (publish:true) or keeps the answer private to the asker (publish:false); decision «rejected» hides the question from the public and «delete» removes it entirely.",
+    description: "Admin-answers a «اسأل منار» question from the review queue: saves the answer and either publishes the Q&A for everyone (publish:true) or keeps the answer private to the asker (publish:false); decision «in_progress» marks the question as being answered so the asker sees that state, «rejected» hides the question from the public and «delete» removes it entirely.",
     request: z.object({
       adminToken: z.string().max(200).default(""),
       itemId: z.number().int().min(1),
-      decision: z.enum(["answer", "rejected", "delete"]),
+      decision: z.enum(["answer", "rejected", "delete", "in_progress"]),
       answer: z.string().trim().max(4000).default(""),
       publish: z.boolean().default(false),
     }),
@@ -2467,6 +2469,14 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       if (args.decision === "delete") {
         await db.delete(schema.manarQuestions).where(eq(schema.manarQuestions.id, args.itemId));
+        ctx.invalidateQueries();
+        return { ok: true, error: "" };
+      }
+      if (args.decision === "in_progress") {
+        await db
+          .update(schema.manarQuestions)
+          .set({ status: "in_progress", updatedAt: new Date() })
+          .where(eq(schema.manarQuestions.id, args.itemId));
         ctx.invalidateQueries();
         return { ok: true, error: "" };
       }
