@@ -598,12 +598,14 @@ async function sendFcmToToken(
       body: JSON.stringify({
         message: {
           token,
-          notification: { title, body },
-          android: {
-            priority: "HIGH",
-            notification: { icon: "ic_stat_icon", color: "#14532d", sound: "default" },
+          android: { priority: "HIGH", ttl: "300s" },
+          data: {
+            kind: "chick_broadcast",
+            katkoty_bubble: "1",
+            title,
+            body,
+            timeout_ms: "25000",
           },
-          data: { kind: "chick_broadcast" },
         },
       }),
       signal: AbortSignal.timeout(20000),
