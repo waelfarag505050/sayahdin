@@ -580,15 +580,20 @@ async function fcmAccessToken(sa: FcmServiceAccount): Promise<string> {
 }
 
 // أقل رقم بناء (versionCode) في نسخة الـAPK اللي فيها خدمة الفقاعة الأصلية.
-// النسخ الأقدم منه بتستقبل إشعارًا عاديًا زي الأول: مش بتعرف تعرض فقاعة،
-// ورسالة data-only من غير بلوك notification مش بتظهر خالص وهي مقفولة.
+// النسخ الأقدم منه صراحةً بتستقبل إشعارًا عاديًا زي الأول: مش بتعرف تعرض
+// فقاعة، ورسالة data-only من غير بلوك notification مش بتظهر خالص وهي مقفولة.
 const KATKOTY_BUBBLE_MIN_BUILD = 21;
 
-// إصدار التطبيق بييجي من العميل عند تسجيل التوكن بصيغة "2.6.0+22"
-// (اسم الإصدار + رقم البناء). نص فاضي = نسخة قديمة ما بتبعتش إصدارها.
+// إصدار التطبيق بييجي من العميل عند تسجيل التوكن بصيغة "2.8.1+78"
+// (اسم الإصدار + رقم البناء). التوكنات المسجّلة من نسخ ما بتبعتش إصدارها
+// أصلًا (ومنها بناء 78 نفسه: العميل ما كانش بيبعت appVersion عند التسجيل)
+// إصدارها فاضي — ودول لازم ياخدوا رسالة الفقاعة، لأن النسخ المنتشرة دلوقتي
+// فيها خدمة الفقاعة، واعتبار الفاضي «قديم» كان بيخلي الرسالة توصل إشعارًا
+// عاديًا والتطبيق مقفول فما تظهرش فقاعة خالص. الإشعار العادي بيروح بس
+// لتوكن صرّح برقم بناء أقدم من أول نسخة فيها الفقاعة.
 function supportsKatkotyBubble(appVersion: string): boolean {
   const m = /\+(\d+)\s*$/.exec((appVersion || "").trim());
-  if (!m) return false;
+  if (!m) return true;
   return Number(m[1]) >= KATKOTY_BUBBLE_MIN_BUILD;
 }
 
@@ -600,8 +605,9 @@ async function sendFcmToToken(
   token: string,
   title: string,
   body: string,
-  bubble: boolean,
-  sentAt: number,
+  sentAt = 0,
+  kind = "chick_broadcast",
+  bubble = true,
 ): Promise<"sent" | "gone" | "failed"> {
   try {
     const res = await fetch(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(sa.projectId)}/messages:send`, {
@@ -611,32 +617,42 @@ async function sendFcmToToken(
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        message: bubble
-          ? {
-              // نسخة فيها الفقاعة: data-only عشان التطبيق يعرض الفقاعة بنفسه
-              // والتطبيق مقفول (بلوك notification بيخلي أندرويد يعرض إشعاره
-              // بنفسه وما بيناديش كود التطبيق خالص).
-              token,
-              android: { priority: "HIGH", ttl: "300s" },
-              data: {
-                kind: "chick_broadcast",
-                katkoty_bubble: "1",
-                title,
-                body,
-                timeout_ms: "25000",
-                sent_at: String(sentAt || 0),
-              },
-            }
-          : {
-              // النسخ القديمة: نفس الإشعار اللي كانت بتستقبله قبل كده بالظبط.
-              token,
-              notification: { title, body },
-              android: {
-                priority: "HIGH",
-                notification: { icon: "ic_stat_icon", color: "#14532d", sound: "default" },
-              },
-              data: { kind: "chick_broadcast" },
-            },
+        message: bubble ? {
+          token,
+          // رسالة بيانات عالية الأولوية من غير notification payload: كده
+          // خدمة KatkotyMessagingService الأصلية بتستلمها حتى والتطبيق
+          // مقفول، فتقرر بنفسها صاحب العرض (التطبيق في الواجهة = الفقاعة
+          // الداخلية بس، مقفول/خلفية = الخارجية) وتعرض فقاعة الكتكوت
+          // العائمة لو إذن الظهور فوق التطبيقات ممنوح، أو إشعارًا عاديًا
+          // بديلًا لو مش ممنوح. الـnotification payload كان بيروح لدرج
+          // النظام مباشرة في الخلفية من غير ما الخدمة تشوفه.
+          // الحقول بصيغة ملف مواصفات الفقاعة: katkoty_bubble ‏("1" تعرض
+          // فقاعة، "0" إشعار بس زي التجريبي) وtitle/body/sent_at (هوية
+          // الرسالة ومنع التكرار والكتم المسجل على الجهاز)، وkind باقي
+          // عشان نسخ الغلاف الأقدم اللي بتتعرف على الرسالة بيه تفضل شغالة
+          // مع الخادم الجديد. ttl قصير (٥ دقائق) عشان رسالة قديمة ما
+          // توصلش متأخرة بعد ساعات وتطلع فقاعة فات وقتها — الرسالة نفسها
+          // محفوظة عند الخادم وبتتأرشف عند فتح التطبيق من الاستطلاع.
+          android: { priority: "HIGH", ttl: "300s" },
+          data: {
+            katkoty_bubble: kind === "chick_broadcast" ? "1" : "0",
+            kind,
+            title,
+            body,
+            timeout_ms: "25000",
+            sent_at: String(sentAt || Date.now()),
+          },
+        } : {
+          // نسخة صرّحت برقم بناء أقدم من خدمة الفقاعة: نفس الإشعار العادي
+          // اللي كانت بتستقبله قبل كده بالظبط.
+          token,
+          notification: { title, body },
+          android: {
+            priority: "HIGH",
+            notification: { icon: "ic_stat_icon", color: "#14532d", sound: "default" },
+          },
+          data: { kind },
+        },
       }),
       signal: AbortSignal.timeout(20000),
     });
@@ -659,13 +675,14 @@ async function sendFcmToAll(
   title: string,
   body: string,
   sentAt = 0,
+  kind = "chick_broadcast",
 ): Promise<{ sent: number; removed: number; failed: number; total: number } | null> {
   const sa = parseFcmServiceAccount(cfg);
   if (!sa) return null;
   const rows = await db.select().from(schema.fcmTokens);
   if (rows.length === 0) return { sent: 0, removed: 0, failed: 0, total: 0 };
   const accessToken = await fcmAccessToken(sa);
-  const results = await Promise.all(rows.map(async (row) => ({ row, result: await sendFcmToToken(sa, accessToken, row.token, title, body, supportsKatkotyBubble(row.appVersion), sentAt) })));
+  const results = await Promise.all(rows.map(async (row) => ({ row, result: await sendFcmToToken(sa, accessToken, row.token, title, body, sentAt, kind, supportsKatkotyBubble(row.appVersion)) })));
   let sent = 0;
   let removed = 0;
   let failed = 0;
@@ -1884,7 +1901,7 @@ export const Actions = {
       token: z.string().max(200).default(""),
       fcmToken: z.string().trim().min(1).max(500),
       platform: z.string().trim().max(20).default("android"),
-      appVersion: z.string().trim().max(20).default(""),
+      appVersion: z.string().trim().max(30).default(""),
     }),
     response: z.object({ ok: z.boolean(), error: z.string() }),
     async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
@@ -1941,7 +1958,8 @@ export const Actions = {
           cfg,
           args.title || "سيهدين — إشعار FCM تجريبي 🔔",
           args.body || "تمام! إشعارات «سيهدين» وصلت لجهازك من الخادم عبر Firebase والتطبيق مقفول 🌿",
-          Date.now(),
+          0,
+          "chick_test",
         );
         if (!result) return { ok: false, error: "ربط Firebase لسه مش مهيّأ عند الخادم", ...zero };
         if (result.removed > 0) ctx.invalidateQueries();

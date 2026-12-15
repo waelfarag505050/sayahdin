@@ -164,7 +164,7 @@ sqlite.exec(`CREATE TABLE IF NOT EXISTS fcm_tokens (
 )`);
 sqlite.exec("CREATE UNIQUE INDEX IF NOT EXISTS fcm_tokens_token_unique ON fcm_tokens (token)");
 // عمود إصدار التطبيق (هجرة 0018): ترقيع آمن لقواعد قائمة — من غير ما نلمس
-// الصفوف الموجودة، والصفوف القديمة بتفضل بإصدار فاضي = نسخة قديمة.
+// الصفوف الموجودة، والصفوف القديمة بتفضل بإصدار فاضي، والخادم بيعتبرها قادرة على الفقاعة.
 {
   const fcmCols = sqlite.query("PRAGMA table_info(fcm_tokens)").all() as { name: string }[];
   if (!fcmCols.some((c) => c.name === "app_version")) {

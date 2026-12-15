@@ -136,7 +136,7 @@ export const manarQuestions = sqliteTable("manar_questions", {
   question: text("question").notNull(),
   answer: text("answer").notNull().default(""),
   published: integer("published").notNull().default(0), // 1 = الرد منشور لكل الناس، 0 = رد خاص للسائل
-  status: text("status", { enum: ["pending", "answered", "rejected"] }).notNull().default("pending"),
+  status: text("status", { enum: ["pending", "answered", "rejected", "in_progress"] }).notNull().default("pending"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
@@ -274,8 +274,10 @@ export const fcmTokens = sqliteTable("fcm_tokens", {
   accountId: integer("account_id").notNull().default(GUEST_ACCOUNT_ID),
   token: text("token").notNull().unique(),
   platform: text("platform").notNull().default("android"),
-  // إصدار التطبيق اللي سجّل التوكن، بصيغة "2.6.0+22" (اسم الإصدار + رقم البناء).
-  // نص فاضي = نسخة قديمة ما بتبعتش إصدارها، فبتاخد إشعارًا عاديًا زي الأول.
+  // إصدار التطبيق اللي سجّل التوكن، بصيغة "2.8.1+78" (اسم الإصدار + رقم
+  // البناء). نص فاضي = نسخة ما بعتتش إصدارها عند التسجيل (ومنها بناء 78):
+  // الخادم بيعتبرها قادرة على فقاعة الكتكوت وبيبعت لها data-only، والإشعار
+  // العادي بيروح بس لرقم بناء صريح أقدم من أول نسخة فيها خدمة الفقاعة.
   appVersion: text("app_version").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
