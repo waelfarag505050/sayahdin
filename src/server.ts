@@ -186,6 +186,28 @@ sqlite.exec(`CREATE TABLE IF NOT EXISTS crash_reports (
   created_at integer NOT NULL
 )`);
 
+// أعمدة سؤال الأمان (هجرة 0019): ترقيع آمن لقواعد قائمة — الهجرات فوق
+// بتشتغل على القواعد الفاضية بس، فقاعدة Cloady الحالية بحساباتها وبياناتها
+// لازم تلاقي الأعمدة الأربعة جاهزة أول تشغيل للكود الجديد من غير ما نلمس
+// أي صف موجود. الحسابات القديمة قيمتها فاضية (لسه ما حطّتش سؤال أمان)
+// والتطبيق بيطلب منها تحطه أول دخول، والإجابة نفسها مش بتتخزن أبدًا —
+// بصمتها بس في security_answer_hash.
+if (tableExists("accounts")) {
+  const accountCols = sqlite.query("PRAGMA table_info(accounts)").all() as { name: string }[];
+  const securityColumns: [string, string][] = [
+    ["security_question", "text DEFAULT '' NOT NULL"],
+    ["security_answer_hash", "text DEFAULT '' NOT NULL"],
+    ["security_answer_attempts", "integer DEFAULT 0 NOT NULL"],
+    ["security_answer_locked_until", "integer"],
+  ];
+  for (const [name, definition] of securityColumns) {
+    if (!accountCols.some((c) => c.name === name)) {
+      sqlite.exec(`ALTER TABLE accounts ADD COLUMN ${name} ${definition}`);
+      console.log(`[sayahdin] column patch applied: accounts.${name}`);
+    }
+  }
+}
+
 // ---------- مخزن الملفات (blobs) على القرص ----------
 function blobPath(key: string): string {
   const safe = normalize(key).replace(/^(\.\.[/\\])+/, "");

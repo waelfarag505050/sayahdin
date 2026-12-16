@@ -64,6 +64,40 @@ async function verifyAccountPassword(password: string, stored: string): Promise<
     return false;
   }
 }
+// ---------- سؤال الأمان لاسترجاع كلمة المرور ----------
+// قرار المالك (١٦ ديسمبر ٢٠٢٦): الاسترجاع بسؤال أمان بيكتبه المستخدم بنفسه
+// مع إجابته وهو بيعمل الحساب — لا رسالة إيميل ولا كود بيتبعت لحد. الإجابة
+// بتتخزن بصمة PBKDF2 بملح عشوائي زي كلمة المرور بالظبط ومش باينة لحد.
+// قبل البصمة الإجابة بتتطبّع تطبيعًا خفيفًا عشان اختلافات الكتابة البريئة ما
+// تقفلش صاحب الحساب برّه: مسافات زايدة بتتشال وبتتضغط، التشكيل والتطويل
+// بيتمسحوا، الحروف اللاتينية بتتوحّد صغيرة، والأرقام العربية (٠-٩) والفارسية
+// (۰-۹) بتتحوّل لأرقام غربية. الحروف نفسها زي ما هي (ة غير ه، ي غير ى) عشان
+// الإجابة تفضل سرّ صاحبها بالحرف اللي كتبه.
+const SECURITY_ANSWER_MAX_ATTEMPTS = 5;
+const SECURITY_ANSWER_LOCK_MS = 30 * 60 * 1000;
+function normalizeSecurityAnswer(answer: string): string {
+  return answer
+    .trim()
+    .replace(/[\u064B-\u0652\u0670\u0640]/g, "")
+    .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)))
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+async function hashSecurityAnswer(answer: string): Promise<string> {
+  return hashAccountPassword(normalizeSecurityAnswer(answer));
+}
+async function verifySecurityAnswer(answer: string, stored: string): Promise<boolean> {
+  if (!stored) return false;
+  return verifyAccountPassword(normalizeSecurityAnswer(answer), stored);
+}
+function arDigits(n: number): string {
+  return String(n).replace(/[0-9]/g, (d) => "٠١٢٣٤٥٦٧٨٩"[Number(d)] ?? d);
+}
+function hasSecurityQuestion(row: { securityQuestion: string; securityAnswerHash: string }): boolean {
+  return row.securityQuestion.trim() !== "" && row.securityAnswerHash !== "";
+}
+
 // نطاق البيانات: المفضلة والتقدم والإعدادات مربوطة بكل حساب على حدة.
 // رمز جلسة صالح → بيانات حسابه؛ وبلا رمز (أو رمز منتهٍ) → نطاق الضيف (0)،
 // فيفضل وضع الضيف شغال زي ما هو. محتوى الإدارة وحده عام ويُقرأ/يُحفظ دائمًا من نطاق الضيف.
@@ -187,10 +221,13 @@ async function requireAdmin(ctx: Ctx, token: string): Promise<void> {
     throw new Error("انتهت جلسة الإدارة، اقفل قسم الإدارة وافتحه من جديد بكلمة المرور");
   }
 }
-// ---------- النشر والـAPK: إعدادات النشر وخدمة الإيميل الحقيقي واشتراكات Push ----------
+// ---------- النشر والـAPK: إعدادات النشر واشتراكات Push/FCM ----------
 // صف إعدادات النشر الوحيد (id = 1) أو القيم الافتراضية لو لسه ما اتحفظش.
-// المفتاح السري (emailApiKey) بيُقرأ من هنا للاستخدام الخادمي بس، وممنوع يتحط
-// في أي response — ردود الأفعال بترجع حالة «مهيّأ/مش مهيّأ» بس.
+// المفاتيح السرية (VAPID الخاص وملف حساب خدمة FCM) بتتقرأ من هنا للاستخدام
+// الخادمي بس، وممنوع تتحط في أي response — ردود الأفعال بترجع حالة
+// «مهيّأ/مش مهيّأ» بس. خدمة إيميل استعادة كلمة المرور (Brevo) اتشالت خالص
+// بقرار المالك ١٦ ديسمبر ٢٠٢٦: الاسترجاع بقى بسؤال الأمان، فلا رسائل
+// بتتبعت ولا مفاتيح إيميل بتتقرأ أو بتتحفظ من هنا.
 type PublishConfigRow = typeof schema.publishConfig.$inferSelect;
 const PUBLISH_DEFAULTS = {
   // رابط نسخة الويب/الخادم العام اللي نشره المالك فعليًا على Cloady (١٠ ديسمبر
@@ -200,8 +237,6 @@ const PUBLISH_DEFAULTS = {
   publicUrl: "https://sayahdin-s2o4oerx-waelfarag505050.cloady.io",
   packageName: "com.sayahdin.app",
   sha256Fingerprint: "",
-  emailFrom: "",
-  emailApiKey: "",
   // مفتاح VAPID العام الحقيقي اللي اتولّد لتطبيق «سيهدين» (١٠ ديسمبر ٢٠٢٦):
   // المفتاح العام مش سرّ — هو اللي المتصفحات بتستخدمه في الاشتراك — فبيتحط
   // افتراضيًا هنا عشان يظهر في «إعدادات النشر» ويشتغل الاشتراك على أي خادم
@@ -226,69 +261,11 @@ async function publishConfigValues(db: AdminDb): Promise<typeof PUBLISH_DEFAULTS
     publicUrl: row.publicUrl || PUBLISH_DEFAULTS.publicUrl,
     packageName: row.packageName || PUBLISH_DEFAULTS.packageName,
     sha256Fingerprint: row.sha256Fingerprint,
-    emailFrom: row.emailFrom,
-    emailApiKey: row.emailApiKey,
     vapidPublicKey: row.vapidPublicKey || PUBLISH_DEFAULTS.vapidPublicKey,
     vapidPrivateKey: row.vapidPrivateKey,
     fcmProjectId: row.fcmProjectId,
     fcmServiceAccountJson: row.fcmServiceAccountJson,
   };
-}
-
-// إرسال إيميل حقيقي بمفتاح المالك المحفوظ خادميًا. الخدمة المختارة لسيهدين
-// هي Brevo (اتقررت ١٠ ديسمبر ٢٠٢٦): خطتها المجانية ٣٠٠ إيميل يوميًا للأبد
-// من غير بطاقة ائتمان، وبتسمح بالإرسال لأي مستلم بمجرد توثيق بريد المُرسل
-// نفسه (المُرسل بيأكّد بريده بضغطة على رابط بيوصله) — من غير دومين خاص.
-// Resend اترفضت كخدمة أساسية لأنها من غير دومين موثّق بتقيّد الإرسال على
-// بريد صاحب حسابها بس، ووائل ما عندوش دومين. المزوّد بيتحدد من شكل المفتاح
-// المحفوظ نفسه: مفتاح Brevo بيبدأ بـ «xkeysib-» فبيتبعت عبر واجهة Brevo
-// (https://api.brevo.com/v3/smtp/email بترويسة api-key)، وأي مفتاح تاني
-// بيتبعت عبر واجهة Resend (https://api.resend.com/emails بـ Bearer) زي ما
-// كان، فأي تهيئة قديمة بتفضل شغالة. النتيجة فيها تفصيلة فشل آمنة (حالة
-// HTTP ونص رد المزوّد المختصر — من غير المفتاح أبدًا) عشان زر الإيميل
-// التجريبي في مركز النشر يقدر يقول للمالك المشكلة فين بالظبط.
-type EmailSendResult = { ok: boolean; detail: string };
-async function sendEmailViaProviderDetailed(cfg: typeof PUBLISH_DEFAULTS, to: string, subject: string, text: string): Promise<EmailSendResult> {
-  if (!cfg.emailFrom || !cfg.emailApiKey) return { ok: false, detail: "خدمة الإيميل لسه مش مهيّأة" };
-  try {
-    if (cfg.emailApiKey.startsWith("xkeysib-")) {
-      const res = await fetch("https://api.brevo.com/v3/smtp/email", {
-        method: "POST",
-        headers: {
-          "api-key": cfg.emailApiKey,
-          "Content-Type": "application/json",
-          Accept: "application/json",
-        },
-        body: JSON.stringify({
-          sender: { name: "سيهدين", email: cfg.emailFrom },
-          to: [{ email: to }],
-          subject,
-          textContent: text,
-        }),
-        signal: AbortSignal.timeout(20000),
-      });
-      if (res.ok) return { ok: true, detail: "" };
-      const body = (await res.text().catch(() => "")).slice(0, 300);
-      return { ok: false, detail: `Brevo ردّت بحالة ${res.status}${body ? `: ${body}` : ""}` };
-    }
-    const res = await fetch("https://api.resend.com/emails", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${cfg.emailApiKey}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ from: cfg.emailFrom, to: [to], subject, text }),
-      signal: AbortSignal.timeout(20000),
-    });
-    if (res.ok) return { ok: true, detail: "" };
-    const body = (await res.text().catch(() => "")).slice(0, 300);
-    return { ok: false, detail: `Resend ردّت بحالة ${res.status}${body ? `: ${body}` : ""}` };
-  } catch {
-    return { ok: false, detail: "تعذّر الاتصال بخدمة الإيميل" };
-  }
-}
-async function sendEmailViaProvider(cfg: typeof PUBLISH_DEFAULTS, to: string, subject: string, text: string): Promise<boolean> {
-  return (await sendEmailViaProviderDetailed(cfg, to, subject, text)).ok;
 }
 
 // ---------- إشعارات Web Push الحقيقية (RFC 8291 + VAPID RFC 8292) ----------
@@ -726,6 +703,11 @@ const accountSchema = z.object({
   suspended: z.boolean(),
   suspendedUntil: z.string(),
   suspensionReason: z.string(),
+  // سؤال الأمان اللي كتبه المستخدم بنفسه (بيظهر له في ملفه عشان يغيّره) وهل
+  // عنده سؤال أصلًا — الحسابات القديمة من غير سؤال والتطبيق بيطلب منها تحطه
+  // أول دخول. إجابة السؤال (ولا بصمتها) ما بترجعش في أي رد أبدًا.
+  securityQuestion: z.string(),
+  hasSecurityQuestion: z.boolean(),
 });
 const authResponse = z.object({
   ok: z.boolean(),
@@ -759,6 +741,8 @@ async function accountOut(ctx: { blobs: { getUrl(key: string): Promise<string> }
     suspended: isAccountSuspended(row),
     suspendedUntil: row.suspendedUntil ? row.suspendedUntil.toISOString() : "",
     suspensionReason: row.suspensionReason ?? "",
+    securityQuestion: row.securityQuestion ?? "",
+    hasSecurityQuestion: hasSecurityQuestion(row),
   };
 }
 
@@ -1204,7 +1188,7 @@ export const Actions = {
   }),
 
   adminDeleteAccount: defineAction({
-    description: "Admin-only: permanently deletes a user account and all its data (sessions, favorites, preferences/progress, leaderboard row, footprints and their reactions, Manar questions, password resets) — the same cascade as a user deleting their own account, without needing the account's password. Requires a valid admin session.",
+    description: "Admin-only: permanently deletes a user account and all its data (sessions, favorites, preferences/progress, leaderboard row, footprints and their reactions, Manar questions, legacy password-reset rows) — the same cascade as a user deleting their own account, without needing the account's password. Requires a valid admin session.",
     request: z.object({ adminToken: z.string().max(200).default(""), accountId: z.number().int().min(1) }),
     response: z.object({ ok: z.boolean(), error: z.string() }),
     async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
@@ -1291,10 +1275,12 @@ export const Actions = {
   }),
 
   registerAccount: defineAction({
-    description: "Creates a new user account with name, email, birth date, optional profile photo, and a PBKDF2-hashed password (never stored in plain text), then starts a login session.",
+    description: "Creates a new user account with name, email, birth date, optional profile photo, a PBKDF2-hashed password (never stored in plain text), and the user's own security question for password recovery (the answer is stored only as a PBKDF2 hash, never in plain text and never returned), then starts a login session. The security question/answer pair is required by the current client; both may be empty only from older app versions, and such accounts are asked to set a question at first sign-in.",
     request: z.object({
       name: z.string().trim().min(1).max(100),
       email: z.string().trim().toLowerCase().email().max(254),
+      securityQuestion: z.string().trim().max(200).default(""),
+      securityAnswer: z.string().max(200).default(""),
       password: z.string().min(6).max(200),
       birthDate: z.string().max(10),
       ...photoFields,
@@ -1303,13 +1289,23 @@ export const Actions = {
     async handler(ctx, args): Promise<AuthResult> {
       const fail = (error: string): AuthResult => ({ ok: false, error, token: "", account: null });
       if (!isValidBirthDate(args.birthDate)) return fail("تاريخ الميلاد غير صحيح");
+      // سؤال الأمان وإجابته بييجوا مع بعض أو ما بييجوش خالص (نسخ قديمة من
+      // التطبيق): سؤال من غير إجابة أو إجابة من غير سؤال ما ينفعش يتحفظ.
+      const securityQuestion = args.securityQuestion.trim();
+      const securityAnswer = args.securityAnswer.trim();
+      if ((securityQuestion === "") !== (securityAnswer === "")) {
+        return fail("اكتب سؤال الأمان وإجابته مع بعض");
+      }
+      if (securityQuestion !== "" && securityQuestion.length < 3) return fail("سؤال الأمان قصير قوي، اكتبه أوضح من كده");
+      if (securityAnswer !== "" && normalizeSecurityAnswer(securityAnswer).length < 2) return fail("إجابة سؤال الأمان قصيرة قوي، اكتب إجابة تفتكرها");
       const db = ctx.db<typeof schema>();
       const existing = await db.select().from(schema.accounts).where(eq(schema.accounts.email, args.email));
       if (existing.length > 0) return fail("هذا البريد مسجّل من قبل، جرّب تسجيل الدخول");
       const passwordHash = await hashAccountPassword(args.password);
+      const securityAnswerHash = securityAnswer !== "" ? await hashSecurityAnswer(securityAnswer) : "";
       const inserted = await db
         .insert(schema.accounts)
-        .values({ name: args.name, email: args.email, passwordHash, birthDate: args.birthDate })
+        .values({ name: args.name, email: args.email, passwordHash, birthDate: args.birthDate, securityQuestion, securityAnswerHash })
         .returning();
       const row = inserted[0];
       if (!row) return fail("تعذر إنشاء الحساب، حاول مرة أخرى");
@@ -1375,7 +1371,7 @@ export const Actions = {
   }),
 
   updateAccount: defineAction({
-    description: "Updates the signed-in account: name, birth date, profile photo (replace or remove), and optionally the password after verifying the current one; the new password is stored PBKDF2-hashed.",
+    description: "Updates the signed-in account: name, birth date, profile photo (replace or remove), optionally the password after verifying the current one (stored PBKDF2-hashed), and optionally the security question and its answer for password recovery — setting or changing them also requires the current password, and the answer is stored only as a PBKDF2 hash. Empty security fields keep the existing question.",
     request: z.object({
       token: z.string().min(1).max(200),
       name: z.string().trim().min(1).max(100),
@@ -1384,6 +1380,8 @@ export const Actions = {
       ...photoFields,
       currentPassword: z.string().max(200).default(""),
       newPassword: z.string().max(200).default(""),
+      securityQuestion: z.string().trim().max(200).default(""),
+      securityAnswer: z.string().max(200).default(""),
     }),
     response: authResponse,
     async handler(ctx, args): Promise<AuthResult> {
@@ -1396,7 +1394,7 @@ export const Actions = {
       const row = rows[0];
       if (!row) return fail("الحساب غير موجود");
       if (!isValidBirthDate(args.birthDate)) return fail("تاريخ الميلاد غير صحيح");
-      const patch: Partial<{ name: string; birthDate: string; photoBlobKey: string | null; passwordHash: string; updatedAt: Date }> = {
+      const patch: Partial<{ name: string; birthDate: string; photoBlobKey: string | null; passwordHash: string; securityQuestion: string; securityAnswerHash: string; securityAnswerAttempts: number; securityAnswerLockedUntil: Date | null; updatedAt: Date }> = {
         name: args.name,
         birthDate: args.birthDate,
         updatedAt: new Date(),
@@ -1406,6 +1404,23 @@ export const Actions = {
         const validCurrent = await verifyAccountPassword(args.currentPassword, row.passwordHash);
         if (!validCurrent) return fail("كلمة المرور الحالية غير صحيحة");
         patch.passwordHash = await hashAccountPassword(args.newPassword);
+      }
+      // وضع سؤال الأمان أول مرة (حساب قديم) أو تغييره من الملف: السؤال
+      // والإجابة مع بعض، وبكلمة المرور الحالية — جلسة مسروقة لوحدها ما
+      // تقدرش تزرع سؤال أمان يقفل الاسترجاع على صاحبه. الحقول الفاضية
+      // معناها «سيب السؤال الحالي زي ما هو».
+      const nextSecurityQuestion = args.securityQuestion.trim();
+      const nextSecurityAnswer = args.securityAnswer.trim();
+      if (nextSecurityQuestion !== "" || nextSecurityAnswer !== "") {
+        if (nextSecurityQuestion === "" || nextSecurityAnswer === "") return fail("اكتب سؤال الأمان وإجابته مع بعض");
+        if (nextSecurityQuestion.length < 3) return fail("سؤال الأمان قصير قوي، اكتبه أوضح من كده");
+        if (normalizeSecurityAnswer(nextSecurityAnswer).length < 2) return fail("إجابة سؤال الأمان قصيرة قوي، اكتب إجابة تفتكرها");
+        const validCurrent = await verifyAccountPassword(args.currentPassword, row.passwordHash);
+        if (!validCurrent) return fail("اكتب كلمة المرور الحالية صح عشان تحفظ سؤال الأمان");
+        patch.securityQuestion = nextSecurityQuestion;
+        patch.securityAnswerHash = await hashSecurityAnswer(nextSecurityAnswer);
+        patch.securityAnswerAttempts = 0;
+        patch.securityAnswerLockedUntil = null;
       }
       if (args.photoAction === "remove") {
         patch.photoBlobKey = null;
@@ -1638,14 +1653,12 @@ export const Actions = {
   }),
 
   getPublishStatus: defineAction({
-    description: "Admin-only: returns the Android-publishing status of «سيهدين» for the owner-only in-app Publishing Center: the public URL and Android package name, the signing-certificate fingerprint, whether real-email delivery is configured on the server (never the API key itself), the public VAPID key for Web Push subscriptions, how many push subscriptions are stored, and the Firebase/FCM link state (project id and whether a valid service-account key is stored server-side — the key itself is never returned — plus how many FCM device tokens are registered). The Publishing Center is hidden from regular users, so this status requires a valid admin session token.",
+    description: "Admin-only: returns the Android-publishing status of «سيهدين» for the owner-only in-app Publishing Center: the public URL and Android package name, the signing-certificate fingerprint, the public VAPID key for Web Push subscriptions, how many push subscriptions are stored, and the Firebase/FCM link state (project id and whether a valid service-account key is stored server-side — the key itself is never returned — plus how many FCM device tokens are registered). The Publishing Center is hidden from regular users, so this status requires a valid admin session token.",
     request: z.object({ adminToken: z.string().min(1).max(200) }),
     response: z.object({
       publicUrl: z.string(),
       packageName: z.string(),
       sha256Fingerprint: z.string(),
-      emailConfigured: z.boolean(),
-      emailFrom: z.string(),
       vapidPublicKey: z.string(),
       vapidConfigured: z.boolean(),
       pushSubscriptions: z.number(),
@@ -1665,8 +1678,6 @@ export const Actions = {
         publicUrl: cfg.publicUrl,
         packageName: cfg.packageName,
         sha256Fingerprint: cfg.sha256Fingerprint,
-        emailConfigured: cfg.emailFrom !== "" && cfg.emailApiKey !== "",
-        emailFrom: cfg.emailFrom,
         vapidPublicKey: keys.publicKey,
         vapidConfigured: keys.publicKey !== "" && keys.privateKey !== "",
         pushSubscriptions: subs.length,
@@ -1678,15 +1689,12 @@ export const Actions = {
   }),
 
   savePublishConfig: defineAction({
-    description: "Admin-only: saves the Android-publishing configuration (public URL, package name, signing fingerprint, email sender, VAPID public key, optionally the email provider API key and the VAPID private key, and the Firebase/FCM link: project id plus optionally the service-account JSON). All keys are stored server-side only and are never returned to any client; an empty key keeps the previously saved one unless its clear flag is set. A newly pasted service-account JSON is validated (must parse and carry project_id, client_email and a private key) before it is stored.",
+    description: "Admin-only: saves the Android-publishing configuration (public URL, package name, signing fingerprint, VAPID public key, optionally the VAPID private key, and the Firebase/FCM link: project id plus optionally the service-account JSON). All keys are stored server-side only and are never returned to any client; an empty key keeps the previously saved one unless its clear flag is set. A newly pasted service-account JSON is validated (must parse and carry project_id, client_email and a private key) before it is stored.",
     request: z.object({
       adminToken: z.string().min(1).max(200),
       publicUrl: z.string().trim().max(500).default(""),
       packageName: z.string().trim().max(120).default("com.sayahdin.app"),
       sha256Fingerprint: z.string().trim().max(200).default(""),
-      emailFrom: z.string().trim().max(254).default(""),
-      emailApiKey: z.string().trim().max(500).default(""),
-      clearEmailKey: z.boolean().default(false),
       vapidPublicKey: z.string().trim().max(500).default(""),
       vapidPrivateKey: z.string().trim().max(500).default(""),
       clearVapidKey: z.boolean().default(false),
@@ -1694,22 +1702,18 @@ export const Actions = {
       fcmServiceAccountJson: z.string().trim().max(20000).default(""),
       clearFcmKey: z.boolean().default(false),
     }),
-    response: z.object({ ok: z.boolean(), error: z.string(), emailConfigured: z.boolean(), vapidConfigured: z.boolean(), fcmConfigured: z.boolean() }),
-    async handler(ctx, args): Promise<{ ok: boolean; error: string; emailConfigured: boolean; vapidConfigured: boolean; fcmConfigured: boolean }> {
+    response: z.object({ ok: z.boolean(), error: z.string(), vapidConfigured: z.boolean(), fcmConfigured: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string; vapidConfigured: boolean; fcmConfigured: boolean }> {
       await requireAdmin(ctx, args.adminToken);
       const db = ctx.db<typeof schema>();
-      const notConfigured = { emailConfigured: false, vapidConfigured: false, fcmConfigured: false };
+      const notConfigured = { vapidConfigured: false, fcmConfigured: false };
       if (args.publicUrl && !/^https:\/\/.+/i.test(args.publicUrl)) {
         return { ok: false, error: "الرابط العام لازم يبدأ بـ https://", ...notConfigured };
       }
       if (args.packageName && !/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/i.test(args.packageName)) {
         return { ok: false, error: "اسم الحزمة شكله مش سليم — مثال: com.sayahdin.app", ...notConfigured };
       }
-      if (args.emailFrom && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(args.emailFrom)) {
-        return { ok: false, error: "بريد «من» شكله مش سليم — اكتبه بصيغة name@example.com", ...notConfigured };
-      }
       const prev = await publishConfigValues(db);
-      const emailApiKey = args.clearEmailKey ? "" : args.emailApiKey !== "" ? args.emailApiKey : prev.emailApiKey;
       const vapidPrivateKey = args.clearVapidKey ? "" : args.vapidPrivateKey !== "" ? args.vapidPrivateKey : prev.vapidPrivateKey;
       // ربط Firebase: معرّف المشروع وملف حساب الخدمة بيتحفظوا زي الأسرار
       // بالظبط (فاضي = خليه زي ما هو). ملف جديد بيتلصق بيتم التحقق من شكله
@@ -1733,32 +1737,14 @@ export const Actions = {
         }
         fcmServiceAccountJson = args.fcmServiceAccountJson;
       }
-      // مفتاح جديد قصير جدًا = لصق ما اكتملش (مفاتيح Brevo وResend الحقيقية
-      // أطول من كده بكتير) — بنرفضه برسالة واضحة بدل ما يتحفظ ويبان بعدين
-      // إن الخدمة «مش مهيّأة» من غير سبب مفهوم.
-      if (!args.clearEmailKey && args.emailApiKey !== "" && args.emailApiKey.length < 20) {
-        return { ok: false, error: "المفتاح اللي في الخانة قصير جدًا — شكله ما اتلصقش كامل. انسخ مفتاح Brevo كله (بيبدأ بـ xkeysib- وطويل) والصقه من جديد وبعدين احفظ", ...notConfigured };
-      }
-      // الحقول الفاضية في طلب الحفظ ما تمسحش المحفوظ قبلها: بريد «من» ومفتاح
-      // VAPID العام بيتحفظوا زي المفاتيح السرية بالظبط (فاضي = خليه زي ما هو).
-      // قبل كده بريد «من» كان بيتمسح لأي حفظ يوصل فاضي — وده اللي حصل فعليًا:
-      // المالك شاف بريده كنص إرشادي (placeholder) فافتكر الخانة مليانة، والحفظ
-      // وصل الخادم ببريد فاضي والمفتاح ما كانش في الخانة أصلًا، فاتحفظ الفراغ
-      // «بنجاح» وفضلت الخدمة مش مهيّأة من غير ما حد ينبّهه.
-      const emailFrom = args.emailFrom !== "" ? args.emailFrom : prev.emailFrom;
+      // حقل مفتاح VAPID العام الفاضي في طلب الحفظ ما يمسحش المحفوظ قبله
+      // (فاضي = خليه زي ما هو)، زي المفاتيح السرية بالظبط.
       const vapidPublicKey = args.vapidPublicKey !== "" ? args.vapidPublicKey : prev.vapidPublicKey;
-      // مفتاح من غير بريد «من» مالوش معنى: بنوقف الحفظ برسالة صريحة بدل ما
-      // يعدّي ويفضل emailConfigured راجع false من غير تفسير.
-      if (emailApiKey !== "" && emailFrom === "") {
-        return { ok: false, error: "بريد «من» فاضي — اكتب بريدك الموثّق كمُرسل في Brevo في خانة بريد «من» الأول وبعدين احفظ، المفتاح لوحده مش كفاية", ...notConfigured };
-      }
       const values = {
         id: 1,
         publicUrl: args.publicUrl,
         packageName: args.packageName || PUBLISH_DEFAULTS.packageName,
         sha256Fingerprint: args.sha256Fingerprint,
-        emailFrom,
-        emailApiKey,
         vapidPublicKey,
         vapidPrivateKey,
         fcmProjectId,
@@ -1774,8 +1760,6 @@ export const Actions = {
             publicUrl: values.publicUrl,
             packageName: values.packageName,
             sha256Fingerprint: values.sha256Fingerprint,
-            emailFrom: values.emailFrom,
-            emailApiKey: values.emailApiKey,
             vapidPublicKey: values.vapidPublicKey,
             vapidPrivateKey: values.vapidPrivateKey,
             fcmProjectId: values.fcmProjectId,
@@ -1788,36 +1772,9 @@ export const Actions = {
       return {
         ok: true,
         error: "",
-        emailConfigured: values.emailFrom !== "" && values.emailApiKey !== "",
         vapidConfigured: keys.publicKey !== "" && keys.privateKey !== "",
         fcmConfigured: fcmConfigured(values),
       };
-    },
-  }),
-
-  sendTestEmail: defineAction({
-    description: "Admin-only: sends a real test email through the configured email provider (Brevo when the stored key starts with xkeysib-, otherwise Resend) so the owner can verify the publishing email setup end to end before relying on it for password-recovery codes. A provider failure returns its HTTP status and short response body (never the API key) so the owner can see exactly what went wrong.",
-    request: z.object({
-      adminToken: z.string().min(1).max(200),
-      to: z.string().trim().toLowerCase().email().max(254),
-    }),
-    response: z.object({ ok: z.boolean(), error: z.string() }),
-    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
-      await requireAdmin(ctx, args.adminToken);
-      const db = ctx.db<typeof schema>();
-      const cfg = await publishConfigValues(db);
-      if (!cfg.emailFrom || !cfg.emailApiKey) {
-        return { ok: false, error: "خدمة الإيميل لسه مش مهيّأة: احفظ بريد «من» ومفتاح API الأول" };
-      }
-      const result = await sendEmailViaProviderDetailed(
-        cfg,
-        args.to,
-        "سيهدين — إيميل تجريبي ✉️",
-        "أهلًا بيك في «سيهدين» 🌿\n\nده إيميل تجريبي من إعدادات النشر عشان تتأكد إن خدمة الإيميل الحقيقي شغالة.\nمن دلوقتي أكواد استعادة كلمة المرور هتوصل للمستخدمين على بريدهم بنفس الطريقة.\n\n— فريق سيهدين",
-      );
-      return result.ok
-        ? { ok: true, error: "" }
-        : { ok: false, error: `المزوّد ما أكّدش الإرسال (${result.detail}) — راجع بريد «من» (لازم يكون موثّقًا عند المزوّد) والمفتاح، وحاول مرة أخرى` };
     },
   }),
 
@@ -1977,63 +1934,34 @@ export const Actions = {
     },
   }),
 
-  requestPasswordReset: defineAction({
-    description: "Starts the «نسيت كلمة المرور» flow: verifies the account's email and registered birth date, then issues a 6-digit reset code (only its PBKDF2 hash is stored, expiring in 30 minutes). When the owner has configured the real email service (Brevo) in the publishing settings, the code is emailed to the account's address and is NEVER returned to the client (sentByEmail:true, empty code); if that send fails, the request fails with an Arabic error and the undelivered code is discarded instead of being shown on screen. Only while no email service is configured at all does the code come back for the legacy on-screen display, so recovery keeps working until the owner finishes the Brevo setup.",
+  getSecurityQuestion: defineAction({
+    description: "Starts the «نسيت كلمة المرور» flow with the security question the user wrote themselves when creating the account: given the account email, returns that question so the user can answer it — no email is sent and no code is issued. Returns ok:false with hasSecurityQuestion:false for older accounts that have not set a question yet.",
     request: z.object({
       email: z.string().trim().toLowerCase().email().max(254),
-      birthDate: z.string().max(10),
     }),
-    response: z.object({ ok: z.boolean(), error: z.string(), code: z.string(), sentByEmail: z.boolean() }),
-    async handler(ctx, args): Promise<{ ok: boolean; error: string; code: string; sentByEmail: boolean }> {
-      const fail = (error: string): { ok: boolean; error: string; code: string; sentByEmail: boolean } => ({ ok: false, error, code: "", sentByEmail: false });
+    response: z.object({ ok: z.boolean(), error: z.string(), question: z.string(), hasSecurityQuestion: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string; question: string; hasSecurityQuestion: boolean }> {
       const db = ctx.db<typeof schema>();
       const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.email, args.email));
       const row = rows[0];
-      if (!row) return fail("لا يوجد حساب بهذا البريد، أنشئ حسابًا جديدًا أولًا");
-      if (!isValidBirthDate(args.birthDate) || row.birthDate !== args.birthDate) {
-        return fail("تاريخ الميلاد غير مطابق للمسجّل في الحساب");
+      if (!row) return { ok: false, error: "لا يوجد حساب بهذا البريد، أنشئ حسابًا جديدًا أولًا", question: "", hasSecurityQuestion: false };
+      if (!hasSecurityQuestion(row)) {
+        return {
+          ok: false,
+          error: "الحساب ده لسه ما حطّش سؤال أمان، فالاسترجاع بيه مش متاح دلوقتي. لو فاكر كلمة المرور ادخل بيها وحط سؤال أمان من ملفك الشخصي، ولو ناسيها كلّم الدعم من صفحة «الدعم والتواصل»",
+          question: "",
+          hasSecurityQuestion: false,
+        };
       }
-      const codeNum = crypto.getRandomValues(new Uint32Array(1))[0] ?? 0;
-      const code = String(100000 + (codeNum % 900000));
-      const codeHash = await hashAccountPassword(code);
-      const now = new Date();
-      await db
-        .insert(schema.passwordResets)
-        .values({ accountId: row.id, codeHash, expiresAt: new Date(now.getTime() + 30 * 60 * 1000), attempts: 0, createdAt: now })
-        .onConflictDoUpdate({
-          target: schema.passwordResets.accountId,
-          set: { codeHash, expiresAt: new Date(now.getTime() + 30 * 60 * 1000), attempts: 0, createdAt: now },
-        });
-      // الإيميل الحقيقي (خدمة Brevo): لو المالك هيّأ خدمة الإيميل في إعدادات
-      // النشر، الكود بيتبعت على بريد الحساب نفسه ومش بيرجع للعميل خالص —
-      // ولو الإرسال فشل والخدمة مهيّأة، الطلب بيفشل برسالة واضحة والكود
-      // اللي ما اتبعتش بيتلغي، فالكود مش بيظهر على الشاشة أبدًا طول ما
-      // الخدمة مهيّأة. عرض الكود على الشاشة بيحصل بس طول ما لسه مفيش أي
-      // خدمة إيميل مهيّأة أصلًا، عشان الاستعادة ما تقفش على حد لحد ما
-      // المالك يكمّل خطوات Brevo ويحط المفتاح.
-      const cfg = await publishConfigValues(db);
-      if (cfg.emailFrom !== "" && cfg.emailApiKey !== "") {
-        const sentByEmail = await sendEmailViaProvider(
-          cfg,
-          row.email,
-          "سيهدين — كود استعادة كلمة المرور 🔐",
-          `أهلًا بيك في «سيهدين» 🌿\n\nكود استعادة كلمة المرور بتاعك هو: ${code}\n\nالكود صالح ٣٠ دقيقة وبيتلغي بعد أول استخدام. لو ما طلبتش الاستعادة دي، تجاهل الرسالة دي وحسابك زي ما هو.\n\n— فريق سيهدين`,
-        );
-        if (!sentByEmail) {
-          await db.delete(schema.passwordResets).where(eq(schema.passwordResets.accountId, row.id));
-          return fail("خدمة الإيميل مهيّأة لكن تعذّر إرسال الكود على بريدك دلوقتي — حاول مرة أخرى بعد شوية، ولو فضلت المشكلة كلّم الدعم");
-        }
-        return { ok: true, error: "", code: "", sentByEmail: true };
-      }
-      return { ok: true, error: "", code, sentByEmail: false };
+      return { ok: true, error: "", question: row.securityQuestion, hasSecurityQuestion: true };
     },
   }),
 
-  resetPassword: defineAction({
-    description: "Completes «نسيت كلمة المرور»: verifies the 6-digit reset code for the account (single use, 30-minute expiry, at most 5 wrong attempts), sets the new PBKDF2-hashed password, ends all the account's other sessions, and signs the user in with a fresh session.",
+  resetPasswordWithSecurityAnswer: defineAction({
+    description: "Completes «نسيت كلمة المرور» by answering the account's own security question: verifies the answer against its stored PBKDF2 hash (the answer itself is never stored or returned), with at most 5 wrong attempts before recovery locks for 30 minutes, then sets the new PBKDF2-hashed password, ends all the account's other sessions, and signs the user in with a fresh session. No email is sent at any point.",
     request: z.object({
       email: z.string().trim().toLowerCase().email().max(254),
-      code: z.string().trim().min(1).max(10),
+      answer: z.string().min(1).max(200),
       newPassword: z.string().min(6).max(200),
     }),
     response: authResponse,
@@ -2043,27 +1971,43 @@ export const Actions = {
       const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.email, args.email));
       const row = rows[0];
       if (!row) return fail("لا يوجد حساب بهذا البريد");
-      const resets = await db.select().from(schema.passwordResets).where(eq(schema.passwordResets.accountId, row.id));
-      const reset = resets[0];
-      if (!reset) return fail("مفيش طلب استعادة شغّال للحساب ده، اطلب كود جديد");
-      if (reset.expiresAt.getTime() <= Date.now() || reset.attempts >= 5) {
-        await db.delete(schema.passwordResets).where(eq(schema.passwordResets.accountId, row.id));
-        return fail("الكود انتهت صلاحيته، اطلب كود جديد");
+      if (!hasSecurityQuestion(row)) {
+        return fail("الحساب ده لسه ما حطّش سؤال أمان، فالاسترجاع بيه مش متاح دلوقتي — كلّم الدعم من صفحة «الدعم والتواصل»");
       }
-      const valid = await verifyAccountPassword(args.code, reset.codeHash);
+      const now = Date.now();
+      // قفل مؤقت بعد محاولات غلط كتير: بيمنع تخمين الإجابة بالتجربة المتكررة،
+      // وبيتفك لوحده بعد ٣٠ دقيقة والعداد بيتصفّر مع أول محاولة بعدها.
+      if (row.securityAnswerLockedUntil && row.securityAnswerLockedUntil.getTime() > now) {
+        const minutes = Math.max(1, Math.ceil((row.securityAnswerLockedUntil.getTime() - now) / 60000));
+        return fail(`محاولات كتير غلط — الاسترجاع واقف مؤقتًا، جرّب تاني بعد ${arDigits(minutes)} دقيقة`);
+      }
+      const attemptsSoFar = row.securityAnswerLockedUntil ? 0 : row.securityAnswerAttempts;
+      const valid = await verifySecurityAnswer(args.answer, row.securityAnswerHash);
       if (!valid) {
+        const attempts = attemptsSoFar + 1;
+        const locked = attempts >= SECURITY_ANSWER_MAX_ATTEMPTS;
         await db
-          .update(schema.passwordResets)
-          .set({ attempts: reset.attempts + 1 })
-          .where(eq(schema.passwordResets.accountId, row.id));
-        return fail("الكود غير صحيح، راجعه وحاول مرة أخرى");
+          .update(schema.accounts)
+          .set({
+            securityAnswerAttempts: locked ? 0 : attempts,
+            securityAnswerLockedUntil: locked ? new Date(now + SECURITY_ANSWER_LOCK_MS) : null,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.accounts.id, row.id));
+        const remaining = SECURITY_ANSWER_MAX_ATTEMPTS - attempts;
+        const remainingLabel = remaining === 1 ? "محاولة واحدة" : remaining === 2 ? "محاولتين" : `${arDigits(remaining)} محاولات`;
+        return fail(locked
+          ? "الإجابة غير صحيحة، ودي كانت آخر محاولة — الاسترجاع وقف ٣٠ دقيقة، وبعدها جرّب تاني"
+          : `الإجابة غير صحيحة، راجعها وحاول مرة أخرى — فاضل ${remainingLabel} قبل ما الاسترجاع يقف مؤقتًا`);
       }
+      if (isAccountSuspended(row)) return fail(suspensionMessage(row));
       const passwordHash = await hashAccountPassword(args.newPassword);
       const updated = await db
         .update(schema.accounts)
-        .set({ passwordHash, updatedAt: new Date() })
+        .set({ passwordHash, securityAnswerAttempts: 0, securityAnswerLockedUntil: null, updatedAt: new Date() })
         .where(eq(schema.accounts.id, row.id))
         .returning();
+      // أي كود استعادة قديم من نظام الإيميل اللي اتشال بيتنضف مع نجاح الاسترجاع
       await db.delete(schema.passwordResets).where(eq(schema.passwordResets.accountId, row.id));
       await db.delete(schema.sessions).where(eq(schema.sessions.accountId, row.id));
       const token = newSessionToken();
@@ -3168,7 +3112,7 @@ export const Actions = {
   }),
 
   exportServerBackup: defineAction({
-    description: "Admin-only: builds one full server backup JSON for «سيهدين» — accounts metadata (never password hashes), every scope's favorites, preferences/progress and the shared admin content (password hash stripped), footprints with reaction counts, Manar questions, the leaderboard, reports/blocks/notifications counts, and the public publishing identity (never the email API key, the VAPID private key, the FCM service-account JSON, session tokens, push endpoints/keys, or FCM device tokens) — records the export time as the last server backup, and returns the JSON string for the owner to download and keep outside the server.",
+    description: "Admin-only: builds one full server backup JSON for «سيهدين» — accounts metadata (never password hashes or security answers), every scope's favorites, preferences/progress and the shared admin content (password hash stripped), footprints with reaction counts, Manar questions, the leaderboard, reports/blocks/notifications counts, and the public publishing identity (never the VAPID private key, the FCM service-account JSON, session tokens, push endpoints/keys, or FCM device tokens) — records the export time as the last server backup, and returns the JSON string for the owner to download and keep outside the server.",
     request: z.object({ adminToken: z.string().min(1).max(200) }),
     response: z.object({ ok: z.boolean(), error: z.string(), backupJson: z.string(), exportedAt: z.string() }),
     async handler(ctx, args): Promise<{ ok: boolean; error: string; backupJson: string; exportedAt: string }> {
@@ -3201,7 +3145,7 @@ export const Actions = {
         format: "sayahdin-server-backup",
         version: 1,
         exportedAt,
-        note: "نسخة احتياطية كاملة لخادم سيهدين من مركز النشر — لا تحتوي أبدًا على بصمات كلمات المرور ولا رموز الجلسات ولا مفاتيح الإيميل/VAPID/FCM السرية ولا عناوين اشتراكات Push ولا توكنات أجهزة FCM.",
+        note: "نسخة احتياطية كاملة لخادم سيهدين من مركز النشر — لا تحتوي أبدًا على بصمات كلمات المرور ولا رموز الجلسات ولا مفاتيح VAPID/FCM السرية ولا عناوين اشتراكات Push ولا توكنات أجهزة FCM.",
         counts: {
           accounts: accounts.length,
           favorites: favorites.length,
@@ -3270,8 +3214,6 @@ export const Actions = {
           publicUrl: cfg.publicUrl,
           packageName: cfg.packageName,
           sha256Fingerprint: cfg.sha256Fingerprint,
-          emailFrom: cfg.emailFrom,
-          emailConfigured: cfg.emailFrom !== "" && cfg.emailApiKey !== "",
           vapidPublicKey: cfg.vapidPublicKey,
           vapidConfigured: cfg.vapidPublicKey !== "" && cfg.vapidPrivateKey !== "",
           fcmProjectId: cfg.fcmProjectId,

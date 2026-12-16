@@ -28,6 +28,15 @@ export const favorites = sqliteTable(
 // حسابات المستخدمين: البريد فريد، وكلمة المرور لا تُحفظ نصًّا صريحًا أبدًا —
 // تُحفظ بصمة PBKDF2 مع ملح عشوائي لكل حساب (password_hash بصيغة pbkdf2$iterations$salt$hash).
 // الصورة الشخصية تُحفظ كبايتات في مخزن الكائنات (photo_blob_key) لا في الجدول.
+// استرجاع كلمة المرور بسؤال أمان بيكتبه المستخدم بنفسه مع إجابته وهو بيعمل
+// الحساب (قرار المالك ١٦ ديسمبر ٢٠٢٦: لا رسالة إيميل ولا كود): السؤال نفسه
+// بيتحفظ نصًّا (هو اللي بيظهر لصاحبه عند الاسترجاع)، أما الإجابة فلا تُحفظ
+// نصًّا أبدًا — بصمة PBKDF2 بملح عشوائي زي كلمة المرور بالظبط
+// (security_answer_hash) ومش بترجع لأي عميل ولا بتظهر للإدارة. الحسابات
+// القديمة اللي اتعملت قبل سؤال الأمان قيمتها فاضية، والتطبيق بيطلب منها
+// تحطه أول دخول. محاولات الإجابة الغلط محدودة: العداد
+// security_answer_attempts بيزيد مع كل إجابة غلط، وعند ٥ محاولات الاسترجاع
+// بيقف لحد security_answer_locked_until (٣٠ دقيقة) وبعدها العداد بيتصفّر.
 export const accounts = sqliteTable("accounts", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   name: text("name").notNull().default(""), // اسم المستخدم الظاهر في حسابه
@@ -35,6 +44,10 @@ export const accounts = sqliteTable("accounts", {
   passwordHash: text("password_hash").notNull(),
   birthDate: text("birth_date").notNull(), // تاريخ الميلاد بصيغة YYYY-MM-DD
   photoBlobKey: text("photo_blob_key"),
+  securityQuestion: text("security_question").notNull().default(""), // سؤال الأمان اللي كتبه المستخدم بنفسه — فاضي = حساب قديم لسه ما حطّش سؤال
+  securityAnswerHash: text("security_answer_hash").notNull().default(""), // بصمة PBKDF2 لإجابة سؤال الأمان — الإجابة نفسها مش محفوظة في أي مكان
+  securityAnswerAttempts: integer("security_answer_attempts").notNull().default(0), // محاولات إجابة غلط متتالية عند الاسترجاع
+  securityAnswerLockedUntil: integer("security_answer_locked_until", { mode: "timestamp_ms" }), // قفل الاسترجاع المؤقت بعد ٥ محاولات غلط
   // إيقاف الحساب من الإدارة (الأمان الاجتماعي): suspended_until فارغ = الحساب شغّال،
   // وقيمة في المستقبل = موقوف لحد التاريخ ده (تاريخ بعيد جدًا = إيقاف دائم)،
   // وsuspension_reason سبب الإيقاف اللي بيظهر للمستخدم الموقوف.
@@ -48,11 +61,11 @@ export const accounts = sqliteTable("accounts", {
     .$defaultFn(() => new Date()),
 });
 
-// أكواد استعادة كلمة المرور («نسيت كلمة المرور»): التطبيق بلا خادم بريد، فالاستعادة
-// بتتم داخل التطبيق نفسه: بعد التحقق من البريد وتاريخ الميلاد المسجّلين، بيتولّد كود
-// من ٦ أرقام بيظهر للمستخدم على الشاشة مرة واحدة، وبصمته بس هي اللي بتتحفظ هنا
-// (PBKDF2 زي كلمات المرور) مع وقت انتهاء (٣٠ دقيقة)؛ الكود بيتلغي بعد أول استخدام
-// ناجح أو بعد ٥ محاولات غلط (attempts).
+// جدول أكواد استعادة كلمة المرور القديم (كود ٦ أرقام كان بيتبعت بالإيميل أو
+// بيظهر على الشاشة): الاسترجاع بقى بسؤال الأمان (قرار المالك ١٦ ديسمبر ٢٠٢٦)
+// فمفيش أكواد جديدة بتتولّد ولا رسائل بتتبعت. الجدول باقي بس عشان أي صفوف
+// قديمة تتنضف مع حذف الحساب أو نجاح الاسترجاع بسؤال الأمان، ومش بيُقرأ في
+// أي طريق استرجاع.
 export const passwordResets = sqliteTable("password_resets", {
   accountId: integer("account_id").primaryKey(),
   codeHash: text("code_hash").notNull(),
@@ -224,23 +237,24 @@ export const appNotifications = sqliteTable("app_notifications", {
 });
 
 // إعدادات النشر والـAPK (صف واحد id = 1): هوية النشر العامة (الرابط العام واسم
-// حزمة الأندرويد وبصمة شهادة التوقيع ومفتاح VAPID العام) وبيانات خدمة الإيميل
-// الحقيقي لاستعادة كلمة المرور. email_api_key سرّ خادمي صرف: بيتحفظ هنا وبيُستخدم
-// من الخادم بس في إرسال الإيميلات، وممنوع يرجع في أي رد لأي عميل — حالة النشر
-// العامة (getPublishStatus) بترجع «email_configured» بس من غير أي سر.
+// حزمة الأندرويد وبصمة شهادة التوقيع ومفتاح VAPID العام) ومفاتيح Push/FCM
+// الخادمية. عمودا email_from/email_api_key بقايا خدمة إيميل استعادة كلمة
+// المرور القديمة (Brevo): الاسترجاع بقى بسؤال الأمان من ١٦ ديسمبر ٢٠٢٦ فلا
+// رسائل بتتبعت ولا العمودان بيُقرأوا أو بيُكتبوا في أي طريق — باقيين في
+// الجدول بس عشان ما نلمسش بيانات محفوظة، وممنوع يرجعوا لأي عميل.
 export const publishConfig = sqliteTable("publish_config", {
   id: integer("id").primaryKey(),
   publicUrl: text("public_url").notNull().default(""), // الرابط العام للنشر (دومين التطبيق لما يتنشر) — فاضي لحد ما المالك يحطه
   packageName: text("package_name").notNull().default("com.sayahdin.app"), // معرّف حزمة الأندرويد في ملفات النشر المولّدة
   sha256Fingerprint: text("sha256_fingerprint").notNull().default(""), // بصمة SHA-256 لشهادة توقيع التطبيق (لملف assetlinks.json)
-  emailFrom: text("email_from").notNull().default(""), // عنوان «من» لرسائل خدمة الإيميل (لازم يكون موثّقًا عند المزوّد)
-  emailApiKey: text("email_api_key").notNull().default(""), // مفتاح API لخدمة الإيميل (Brevo — بيبدأ بـ xkeysib-؛ والخادم بيوجّه أي مفتاح تاني لواجهة Resend) — سرّ خادمي لا يُرسل لأي عميل أبدًا
+  emailFrom: text("email_from").notNull().default(""), // بقايا قديمة غير مستخدمة (خدمة إيميل الاستعادة اتشالت)
+  emailApiKey: text("email_api_key").notNull().default(""), // بقايا قديمة غير مستخدمة — سرّ خادمي لا يُرسل لأي عميل أبدًا
   vapidPublicKey: text("vapid_public_key").notNull().default(""), // مفتاح VAPID العام لاشتراكات Web Push
-  vapidPrivateKey: text("vapid_private_key").notNull().default(""), // مفتاح VAPID الخاص — سرّ خادمي صرف زي مفتاح الإيميل: بيوقّع إشعارات Web Push من الخادم بس، وممنوع يرجع في أي رد لأي عميل
+  vapidPrivateKey: text("vapid_private_key").notNull().default(""), // مفتاح VAPID الخاص — سرّ خادمي صرف: بيوقّع إشعارات Web Push من الخادم بس، وممنوع يرجع في أي رد لأي عميل
   // ربط مشروع Firebase بتاع المالك لإشعارات FCM الحقيقية لغلاف الـAPK (رسائل
   // الكتكوت توصل والتطبيق مقفول): fcm_project_id معرّف مشروع Firebase،
   // وfcm_service_account_json محتوى ملف مفتاح حساب الخدمة (JSON كامل) اللي
-  // المالك بينزّله من Firebase Console — سرّ خادمي صرف زيه زي مفتاح الإيميل:
+  // المالك بينزّله من Firebase Console — سرّ خادمي صرف:
   // بيتحفظ هنا وبيُستخدم من الخادم بس في إصدار رموز OAuth2 لإرسال FCM،
   // وممنوع يرجع في أي رد لأي عميل (الحالة العامة بترجع fcm_configured بس).
   fcmProjectId: text("fcm_project_id").notNull().default(""),
