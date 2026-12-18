@@ -99,6 +99,21 @@ export const leaderboard = sqliteTable("leaderboard", {
     .$defaultFn(() => new Date()),
 });
 
+// لوحة صدارة قسم «مسابقات دينية» الأسبوعية: نفس فكرة لوحة «فليتنافس
+// المتنافسون» لكن بنقاط المسابقات وحدها (سؤال اليوم وجولات المستويات)،
+// صف واحد لكل حساب فيه نقاط أسبوعه الحالي واختياره الظهور أو الإخفاء.
+// النقاط والنجوم والسلسلة والشارات نفسها محفوظة في تقدم كل حساب، والجدول
+// ده مرآة أسبوعية للترتيب بين المسجلين بس — الضيف ما بيظهرش فيها.
+export const quizLeaderboard = sqliteTable("quiz_leaderboard", {
+  accountId: integer("account_id").primaryKey(),
+  weekKey: text("week_key").notNull(),
+  points: integer("points").notNull().default(0),
+  visible: integer("visible").notNull().default(1), // 1 ظاهر في اللوحة، 0 مخفي باختياره
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
 // قسم «اترك بصمة»: كل ما يكتبه مستخدم (كلمة طيبة، دعاء لغيره، فايدة مقترحة — حديث أو
 // دعاء أو قصة — أو صدقة جارية: إهداء ختمة أو تسبيحات بنية شخص) بيتحفظ هنا أولًا بحالة
 // «pending» (قيد المراجعة) ومش بيظهر للناس غير بعد موافقة الإدارة («approved»)،

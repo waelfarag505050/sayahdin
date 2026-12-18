@@ -208,6 +208,17 @@ if (tableExists("accounts")) {
   }
 }
 
+// جدول لوحة صدارة المسابقات الأسبوعية (هجرة 0020): ترقيع آمن لقواعد قائمة —
+// بيتعمل هنا لو مش موجود عشان أفعال syncQuizLeaderboard/getQuizLeaderboard
+// تشتغل على قاعدة Cloady الحالية من غير لمس أي حساب أو بيانات موجودة.
+sqlite.exec(`CREATE TABLE IF NOT EXISTS quiz_leaderboard (
+  account_id integer PRIMARY KEY NOT NULL,
+  week_key text NOT NULL,
+  points integer DEFAULT 0 NOT NULL,
+  visible integer DEFAULT 1 NOT NULL,
+  updated_at integer NOT NULL
+)`);
+
 // ---------- مخزن الملفات (blobs) على القرص ----------
 function blobPath(key: string): string {
   const safe = normalize(key).replace(/^(\.\.[/\\])+/, "");

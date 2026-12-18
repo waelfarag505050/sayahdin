@@ -1207,6 +1207,7 @@ export const Actions = {
       await db.delete(schema.favorites).where(eq(schema.favorites.accountId, accountId));
       await db.delete(schema.userData).where(eq(schema.userData.accountId, accountId));
       await db.delete(schema.leaderboard).where(eq(schema.leaderboard.accountId, accountId));
+      await db.delete(schema.quizLeaderboard).where(eq(schema.quizLeaderboard.accountId, accountId));
       await db.delete(schema.passwordResets).where(eq(schema.passwordResets.accountId, accountId));
       await db.delete(schema.reports).where(eq(schema.reports.reporterAccountId, accountId));
       await db.delete(schema.reports).where(eq(schema.reports.targetAccountId, accountId));
@@ -1492,6 +1493,88 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const myId = await accountIdForToken(ctx, args.token);
       const rows = await db.select().from(schema.leaderboard).where(eq(schema.leaderboard.weekKey, args.weekKey));
+      const myBlockedL = await blockedIdsFor(db, myId);
+      const suspendedIdsL = await suspendedAccountIds(db);
+      const visibleRows = rows
+        .filter((r) => r.visible === 1)
+        .filter((r) => r.accountId === myId || (!myBlockedL.has(r.accountId) && !suspendedIdsL.has(r.accountId)))
+        .sort((a, b) => b.points - a.points || a.accountId - b.accountId);
+      const accountsById = new Map<number, AccountRow>();
+      if (visibleRows.length > 0) {
+        const accs = await db.select().from(schema.accounts);
+        for (const a of accs) accountsById.set(a.id, a);
+      }
+      const entries = await Promise.all(visibleRows.slice(0, 50).map(async (r) => {
+        const acc = accountsById.get(r.accountId);
+        return {
+          accountId: r.accountId,
+          name: acc?.name?.trim() ? acc.name.trim() : "صديق",
+          photoUrl: acc?.photoBlobKey ? await ctx.blobs.getUrl(acc.photoBlobKey) : "",
+          points: r.points,
+          isMe: r.accountId === myId,
+        };
+      }));
+      const mine = rows.find((r) => r.accountId === myId);
+      const myRank = mine && mine.visible === 1 ? visibleRows.findIndex((r) => r.accountId === myId) + 1 : 0;
+      return {
+        entries,
+        myPoints: mine ? mine.points : 0,
+        myRank,
+        myVisible: mine ? mine.visible === 1 : true,
+      };
+    },
+  }),
+
+  syncQuizLeaderboard: defineAction({
+    description: "Syncs the signed-in account's weekly «مسابقات دينية» quiz points and leaderboard visibility choice; guests (no valid session) and suspended accounts are ignored.",
+    request: z.object({
+      token: z.string().max(200).default(""),
+      weekKey: z.string().min(1).max(20),
+      points: z.number().int().min(0).max(1000000),
+      visible: z.boolean(),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<{ ok: true }> {
+      const db = ctx.db<typeof schema>();
+      const accountId = await accountIdForToken(ctx, args.token);
+      if (accountId === schema.GUEST_ACCOUNT_ID) return { ok: true };
+      // الحساب الموقوف ما بيظهرش في لوحة صدارة المسابقات طول إيقافه
+      const meRow = await accountRowById(db, accountId);
+      if (meRow && isAccountSuspended(meRow)) return { ok: true };
+      await db
+        .insert(schema.quizLeaderboard)
+        .values({ accountId, weekKey: args.weekKey, points: args.points, visible: args.visible ? 1 : 0, updatedAt: new Date() })
+        .onConflictDoUpdate({
+          target: schema.quizLeaderboard.accountId,
+          set: { weekKey: args.weekKey, points: args.points, visible: args.visible ? 1 : 0, updatedAt: new Date() },
+        });
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+
+  getQuizLeaderboard: defineAction({
+    description: "Returns the weekly «مسابقات دينية» quiz leaderboard: visible accounts of the given week ordered by quiz points with names and profile photos, plus the caller's own points and rank (rank is 0 when the caller is hidden or has no account). Blocked and suspended accounts are excluded for the caller.",
+    request: z.object({
+      token: z.string().max(200).default(""),
+      weekKey: z.string().min(1).max(20),
+    }),
+    response: z.object({
+      entries: z.array(z.object({
+        accountId: z.number(),
+        name: z.string(),
+        photoUrl: z.string(),
+        points: z.number(),
+        isMe: z.boolean(),
+      })),
+      myPoints: z.number(),
+      myRank: z.number(),
+      myVisible: z.boolean(),
+    }),
+    async handler(ctx, args) {
+      const db = ctx.db<typeof schema>();
+      const myId = await accountIdForToken(ctx, args.token);
+      const rows = await db.select().from(schema.quizLeaderboard).where(eq(schema.quizLeaderboard.weekKey, args.weekKey));
       const myBlockedL = await blockedIdsFor(db, myId);
       const suspendedIdsL = await suspendedAccountIds(db);
       const visibleRows = rows
@@ -2047,6 +2130,7 @@ export const Actions = {
       await db.delete(schema.favorites).where(eq(schema.favorites.accountId, accountId));
       await db.delete(schema.userData).where(eq(schema.userData.accountId, accountId));
       await db.delete(schema.leaderboard).where(eq(schema.leaderboard.accountId, accountId));
+      await db.delete(schema.quizLeaderboard).where(eq(schema.quizLeaderboard.accountId, accountId));
       await db.delete(schema.passwordResets).where(eq(schema.passwordResets.accountId, accountId));
       await db.delete(schema.reports).where(eq(schema.reports.reporterAccountId, accountId));
       await db.delete(schema.reports).where(eq(schema.reports.targetAccountId, accountId));
