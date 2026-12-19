@@ -20,7 +20,7 @@
 // هنا أو في إعدادات النشر جوه التطبيق، والأولوية لهذا المتغير).
 import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
-import { existsSync, mkdirSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
 import { Actions } from "./actions";
 import * as schema from "./schema";
@@ -219,6 +219,18 @@ sqlite.exec(`CREATE TABLE IF NOT EXISTS quiz_leaderboard (
   updated_at integer NOT NULL
 )`);
 
+// جدول حدود المحاولات (هجرة 0021 rate_limits): ترقيع آمن لقواعد قائمة —
+// بيتعمل هنا لو مش موجود قبل ما أي فعل يتنادى، عشان الخادم الجديد يشتغل
+// على قاعدة Cloady القديمة من غير لمس أي حساب أو بيانات موجودة.
+sqlite.exec(`CREATE TABLE IF NOT EXISTS rate_limits (
+  key text PRIMARY KEY NOT NULL,
+  attempts integer DEFAULT 0 NOT NULL,
+  window_started_at integer NOT NULL,
+  locked_until integer,
+  lock_count integer DEFAULT 0 NOT NULL,
+  updated_at integer NOT NULL
+)`);
+
 // ---------- مخزن الملفات (blobs) على القرص ----------
 function blobPath(key: string): string {
   const safe = normalize(key).replace(/^(\.\.[/\\])+/, "");
@@ -251,6 +263,17 @@ function blobsFor(base: string): Ctx["blobs"] {
         ? (await typeFile.text()).trim()
         : "application/octet-stream";
       return { contentType, size: file.size };
+    },
+    async delete(key) {
+      // حذف فعلي لبايتات الملف وملف نوعه من القرص؛ غياب أيٍّ منهما مش خطأ
+      // (الحذف idempotent — نفس عقد blobs.delete في منصة Space).
+      for (const path of [blobPath(key), `${blobPath(key)}.type`]) {
+        try {
+          unlinkSync(path);
+        } catch {
+          // مش موجود أصلًا — تمام
+        }
+      }
     },
   };
 }

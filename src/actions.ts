@@ -1,5 +1,5 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "./sdk";
-import { and, asc, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, like, lt, ne, sql } from "drizzle-orm";
 import * as schema from "./schema";
 
 const favoriteSchema = z.object({
@@ -13,6 +13,817 @@ const favoriteSchema = z.object({
 });
 
 const okResponse = z.object({ ok: z.literal(true) });
+
+// حدود حقول المفضلة (toggleFavorite والاستيراد بنفس الحدود): لازم تغطي
+// أقصى مفضلة شرعية مركّبة بيبنيها العميل من عنصر إدارة منقّى عنده
+// (sanitizeAdminCustom: عنوان ٥٠٠، جسم ٢٠٠٠٠، مصدر meta ٢٠٠٠،
+// extra ٥٠٠٠، question ٢٠٠٠) — الحدود القديمة (٣٠٠/٢٠٠٠٠/٥٠٠) كانت
+// بترفض مفضلة شرعية فتفضل معلّقة في طابور المزامنة:
+// - العنوان: ذكر مسبحة مضاف من الإدارة عنوان مفضلته في البحث نصه نفسه
+//   (جسمه لحد ٢٠٠٠٠)، وعنوان الحديث المضاف «حديث — » + مصدره لحد
+//   ٢٠٠٧، وبادئة قسم فوق عنوان ٥٠٠ لحد ≈٥٣٨ — فالسقف ٢٠٠٠٠.
+// - الجسم: أطول تركيب «أمهات المؤمنين» المضافة (ummahatFavBody):
+//   الاسم ٥٠٠ ببادئته ولاحقته (٥٣١) + حقول extra الثلاثة ٤٩٩٨ بوسومها
+//   + أجزاء الجسم الثلاثة ١٩٩٩٦ بوسومها + التأمل question ٢٠٠٠ بوسمه
+//   + مساهمة meta — وهي مفتاح الحساب: sources في سطر «المصادر» هي
+//   meta نفسها بعد replaceAll("|", " • ")، فكل فاصل | فيها بيتمدد من
+//   حرف لثلاثة. أقصاها مش بمحتوى يملأ حقولها السبعة (١٩٩٤ فرديًا
+//   وسطر مصادر ٢٠١٢، وده تركيب ٣١٧٠٣ بس) لكن بحقول سبعة بحرف واحد
+//   وباقي meta فواصل (١٩٩٣ فاصلًا): مصادر ودرجات فردية بوسومها
+//   وفواصلها ٨٧ وسطر «المصادر» ٥٩٩٤، والمجموع كله بفواصل الأجزاء
+//   ٣٣٦٨٩؛ وبعده المواقف ≈٢٧٥٤٦ (عنوان ببادئة + جسم + معنى extra +
+//   تأمل question) والخطب ≈٢٧٥٢١ ومنار/الحديث جسم + extra بفاصل
+//   ≈٢٥٠٠٢ — فالسقف ٣٤٠٠٠.
+// - المصدر meta: موقف مضاف مصدره ٢٠٠٠ + « — » + درجته من آخر extra
+//   لحد ٤٩٨٩ ≈٦٩٩٣، وزوجة مضافة مصدر مفضلتها sources الممددة
+//   بفواصلها لحد ٦٠٠٠ — فالسقف ٧٠٠٠.
+// سقوف محدودة بهامش صغير فوق الأقصى الشرعي المحسوب، لا مفتوحة.
+const FAVORITE_TITLE_MAX = 20000;
+const FAVORITE_BODY_MAX = 34000;
+const FAVORITE_META_MAX = 7000;
+
+// [sanitize:start]
+// تنقية الخادم لحقول prefs/progress المعروفة بتوازٍ مع تنقية العميل عند
+// التحميل (App.tsx وkhatma.ts): العميل بينقّي، لكن الخادم ما يخزّنش ولا
+// يخرّج قيمًا مستحيلة قبل أول حفظ عميل. بتتطبق في كل مسار بيخزّن أو يخرّج
+// (إرجاع/حفظ/تصدير/استيراد/أرشيف الخادم)، فالصفوف القديمة بتتنقّى عند
+// خروجها أو إعادة حفظها لا في مكانها. الحقول الغايبة بتفضل غايبة (العميل
+// بيدمج افتراضياته)، والقيم الصالحة بتعدي زي ما هي، والحقول المجهولة غير
+// الضارة بتعدي لتوافق قدامي — ما عدا الحقول الزائدة جوه prayerCustomCity
+// اللي بتُسقط زي العميل. الافتراضيات والنطاقات والقوائم من العميل حرفيًا.
+
+// حد حجم prefs: أقصى prefs شرعية تنتجها الواجهة وتنقيتها ≈ ٥٤٢ ألف حرف
+// (doneDays حتى ٣٦٥٠ رقمًا ≈ ١٧ ألفًا، وadjustLog عشرون سجلًا كل واحد
+// prevDoneDays حتى ٣٦٥٠ ≈ ٣٤٤ ألفًا، وhistory مائتا سجل بنية ٢٠٠ حرف
+// ≈ ٥٧ ألفًا، وmissed حتى ٤٠٠٠ ≈ ١٠٤ آلاف، وlastAction.days حتى ٣٦٥٠
+// ≈ ١٧ ألفًا، وباقي الحقول ≈ ٣ آلاف) و≈ ٥٨٣ ألفًا لو النوايا واسم
+// المدينة كلها علامات تنصيص مهربّة في JSON. الحد ٧٠٠ ألف بهامش معقول
+// فوقها، فلا تقدم ختمة شرعي بيكسر المزامنة أو الاستيراد.
+const PREFS_JSON_MAX = 700000;
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === "object" && !Array.isArray(v);
+}
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+// تاريخ todayKey حقيقي موحّد بلا أصفار بادئة زي canonDateKey في العميل:
+// سنة ٤ أرقام وشهر ويوم موجودين فعلًا (كبيسة فبراير محسوبة)، والفاسد null
+function canonSanitizeDateKey(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(v.trim());
+  if (!m) return null;
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  const dt = new Date(Date.UTC(2000, mo - 1, d));
+  dt.setUTCFullYear(y);
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return null;
+  return `${y}-${mo}-${d}`;
+}
+// «المستقبلي» بعد بكرة UTC: يوم جهاز المستخدم الشرعي ممكن يسبق يوم
+// الخادم UTC بيوم (مناطق شرقية)، فالنهاردة عنده ما يتسقطش، والمستقبل
+// البعيد المستحيل بيتسقط. canon تاريخ موحّد صالح من canonSanitizeDateKey.
+function isFutureBeyondTomorrowUtc(canon: string): boolean {
+  const [y = 1970, mo = 1, d = 1] = canon.split("-").map(Number);
+  const cap = new Date();
+  cap.setUTCDate(cap.getUTCDate() + 1);
+  const capKey = Date.UTC(cap.getUTCFullYear(), cap.getUTCMonth(), cap.getUTCDate());
+  return Date.UTC(y, mo - 1, d) > capKey;
+}
+// تاريخ يوم منجز/محتسب: الصالح غير المستقبلي زي ما هو موحّدًا، والفاسد
+// أو المستقبلي بيتصفّر لفارغ.
+function sanitizePastDateField(obj: Record<string, unknown>, key: string): void {
+  if (!(key in obj)) return;
+  const canon = canonSanitizeDateKey(obj[key]);
+  obj[key] = canon && !isFutureBeyondTomorrowUtc(canon) ? canon : "";
+}
+// عدّاد صحيح غير سالب بسقف: الكسري بيُقرّب لتحت والزائد بيقف عند السقف،
+// وغير الرقم/السالب/غير المنتهي صفر — زي num/numOr في العميل مع السقوف
+function sanitizeCappedCounter(v: unknown, max: number): number {
+  return isFiniteNumber(v) && v > 0 ? Math.min(max, Math.floor(v)) : 0;
+}
+// عدد صحيح في نطاق: الكسري بيُقرّب لتحت والزائد عن السقف بيقف عنده،
+// وغير الرقم/السالب/غير المنتهي بيرجع للافتراضي
+function sanitizeIntInRange(v: unknown, min: number, max: number, fallback: number): number {
+  if (!isFiniteNumber(v) || v < min) return fallback;
+  return Math.min(max, Math.floor(v));
+}
+
+// صفحات بداية السور الـ١١٤ في مصحف المدينة (مرآة عمود page في quran.ts
+// عند العميل): صفحة موضع المصحف لازم تكون صفرًا (غير مضبوطة) أو داخل
+// صفحات سورتها الحقيقية من صفحة بدايتها لآخر صفحة فيها آية منها.
+const SURAH_START_PAGES = [
+  1, 2, 50, 77, 106, 128, 151, 177, 187, 208, 221, 235, 249, 255, 262, 267, 282, 293, 305, 312,
+  322, 332, 342, 350, 359, 367, 377, 385, 396, 404, 411, 415, 418, 428, 434, 440, 446, 453, 458, 467,
+  477, 483, 489, 496, 499, 502, 507, 511, 515, 518, 520, 523, 526, 528, 531, 534, 537, 542, 545, 549,
+  551, 553, 554, 556, 558, 560, 562, 564, 566, 568, 570, 572, 574, 575, 577, 578, 580, 582, 583, 585,
+  586, 587, 587, 589, 590, 591, 591, 592, 593, 594, 595, 595, 596, 596, 597, 597, 598, 598, 599, 599,
+  600, 600, 601, 601, 601, 602, 602, 602, 603, 603, 603, 604, 604, 604,
+];
+// آخر صفحة حقيقية لكل سورة (آخر صفحة فيها آية منها)، مشتقة من بيانات
+// بدايات الصفحات KHATMA_PAGE_STARTS في client/src/khatma.ts (أول آية في
+// كل صفحة من الـ٦٠٤) مع أعداد آيات السور (KHATMA_SURAH_OFFSETS ومجموع
+// ٦٢٣٦): صفحة بداية السورة التالية مش دايمًا آخر صفحة للسورة — ٤٨ سورة
+// لها آيات في صفحة بداية التالية (زي النساء ٤:١٧٦ في صفحة ١٠٦ اللي
+// بتبدأ بيها، وآل عمران بتنتهي ٧٦ فصفحة ٧٧ بداية النساء بلا آية منها)،
+// و٤٩ حالة صفحة بداية التالية بلا أي آية من السورة (زي البقرة بتنتهي
+// ٤٩ وصفحة ٥٠ بداية آل عمران فـ{surah:2,page:50} مستحيلة). الجدول ده
+// هو نفسه المتفق عليه مع العميل، ويتحدّث معاه لو بيانات الصفحات اتغيرت.
+const SURAH_LAST_PAGES = [
+  1, 49, 76, 106, 127, 150, 176, 186, 207, 221,
+  235, 248, 255, 261, 267, 281, 293, 304, 312, 321,
+  331, 341, 349, 359, 366, 376, 385, 396, 404, 410,
+  414, 417, 427, 434, 440, 445, 452, 458, 467, 476,
+  482, 489, 495, 498, 502, 506, 510, 515, 517, 520,
+  523, 525, 528, 531, 534, 537, 541, 545, 548, 551,
+  552, 554, 555, 557, 559, 561, 564, 566, 568, 570,
+  571, 573, 575, 577, 578, 580, 581, 583, 584, 586,
+  586, 587, 589, 590, 590, 591, 592, 593, 594, 595,
+  595, 596, 596, 597, 597, 598, 598, 599, 599, 600,
+  600, 600, 601, 601, 601, 602, 602, 602, 603, 603,
+  603, 604, 604, 604,
+];
+// حالة «مسابقات دينية»: الحقول المعروفة بتتنقّى بموازاة sanitizeQuiz في
+// quiz-data.ts عند العميل وبسقوف العدّادات المتفق عليها (نقاط الأسبوع
+// مليون، والمجموع عشرة ملايين، والنجوم مليون، وأفضل سلسلة ٣٦٥٠٠،
+// وجولات المستوى مليون وأفضل نتيجة ٢٠٠ وأفضل إجابات صحيحة ١٠ — كلها
+// صحيحة غير سالبة)، والحقول المجهولة بتفضل زي ما هي لتوافق قدامي بدل
+// إعادة بناء الكائن وحذف أي حقل شرعي جديد. الغايب يفضل غايبًا (العميل
+// بيدمج افتراضياته)، وغير الكائن بيرجع كائنًا فارغًا زي comp. تواريخ
+// weekKey/daily/activeDays موحّدة حقيقية، والمستقبلي منها بعد بكرة UTC
+// بيتسقط (سماح فارق المنطقة الزمنية لجهاز متقدم عن UTC).
+function sanitizeQuizProgress(raw: unknown): unknown {
+  if (!isPlainRecord(raw)) return {};
+  const quiz: Record<string, unknown> = { ...raw };
+  if ("weekPoints" in quiz) quiz.weekPoints = sanitizeCappedCounter(quiz.weekPoints, 1000000);
+  if ("totalPoints" in quiz) quiz.totalPoints = sanitizeCappedCounter(quiz.totalPoints, 10000000);
+  if ("stars" in quiz) quiz.stars = sanitizeCappedCounter(quiz.stars, 1000000);
+  if ("bestStreak" in quiz) quiz.bestStreak = sanitizeCappedCounter(quiz.bestStreak, 36500);
+  if ("weekKey" in quiz) {
+    const canon = canonSanitizeDateKey(quiz.weekKey);
+    quiz.weekKey = canon && !isFutureBeyondTomorrowUtc(canon) ? canon : "";
+  }
+  if ("hidden" in quiz) quiz.hidden = quiz.hidden === true;
+  if ("activeDays" in quiz) {
+    quiz.activeDays = [...new Set((Array.isArray(quiz.activeDays) ? quiz.activeDays : [])
+      .map((x) => canonSanitizeDateKey(x))
+      .filter((x): x is string => x !== null && !isFutureBeyondTomorrowUtc(x)))]
+      .sort((a, b) => {
+        const [ay = 1970, am = 1, ad = 1] = a.split("-").map(Number);
+        const [by = 1970, bm = 1, bd = 1] = b.split("-").map(Number);
+        return Date.UTC(ay, am - 1, ad) - Date.UTC(by, bm - 1, bd);
+      })
+      .slice(-370);
+  }
+  if ("daily" in quiz) {
+    const daily: Record<string, { qid: string; picked: number }> = {};
+    if (isPlainRecord(quiz.daily)) {
+      for (const [k, v] of Object.entries(quiz.daily)) {
+        const key = canonSanitizeDateKey(k);
+        if (!key || isFutureBeyondTomorrowUtc(key) || !isPlainRecord(v)) continue;
+        if (typeof v.qid !== "string" || !v.qid) continue;
+        if (!isFiniteNumber(v.picked) || !Number.isInteger(v.picked) || v.picked < 0 || v.picked > 3) continue;
+        daily[key] = { qid: v.qid.slice(0, 80), picked: v.picked };
+      }
+    }
+    const keys = Object.keys(daily).sort((a, b) => {
+      const [ay = 1970, am = 1, ad = 1] = a.split("-").map(Number);
+      const [by = 1970, bm = 1, bd = 1] = b.split("-").map(Number);
+      return Date.UTC(ay, am - 1, ad) - Date.UTC(by, bm - 1, bd);
+    }).slice(-90);
+    quiz.daily = Object.fromEntries(keys.map((k) => [k, daily[k]]));
+  }
+  if ("seen" in quiz) {
+    quiz.seen = [...new Set((Array.isArray(quiz.seen) ? quiz.seen : [])
+      .filter((x): x is string => typeof x === "string" && x.length > 0))].slice(-120);
+  }
+  if ("levels" in quiz) {
+    if (!isPlainRecord(quiz.levels)) {
+      quiz.levels = {};
+    } else {
+      const levels: Record<string, unknown> = {};
+      for (const [lv, rawLv] of Object.entries(quiz.levels)) {
+        if (!isPlainRecord(rawLv)) continue;
+        const level: Record<string, unknown> = { ...rawLv };
+        if ("rounds" in level) level.rounds = sanitizeCappedCounter(level.rounds, 1000000);
+        if ("bestScore" in level) level.bestScore = sanitizeCappedCounter(level.bestScore, 200);
+        if ("bestCorrect" in level) level.bestCorrect = sanitizeCappedCounter(level.bestCorrect, 10);
+        if ("badge" in level) level.badge = level.badge === true;
+        levels[lv] = level;
+      }
+      quiz.levels = levels;
+    }
+  }
+  return quiz;
+}
+
+// ---------- progress ----------
+// علامات المصحف على الجهاز بس: الحقول القديمة bookmarks/scanBookmark/
+// wirdBookmark جوه كائن progress ما بتتخزنش ولا بتطلع من الخادم أبدًا،
+// حتى لو فضلت في صف قديم أو جت في ملف استيراد قديم — بتتصفّر هنا في كل
+// مسار (إرجاع/حفظ/تصدير/استيراد/أرشيف الخادم) وباقي الحقول زي ما هي.
+// JSON تالف أو progress مش كائن عادي بيرجع "{}" بدل النص الخام، فلا
+// بيتحفظ ولا بيطلع ولا بيتأرشف حاملًا قيم العلامات، والعميل بيدمج
+// الافتراضيات.
+function stripLegacyMushafBookmarks(progress: Record<string, unknown>): Record<string, unknown> {
+  return { ...progress, bookmarks: [], scanBookmark: null, wirdBookmark: null };
+}
+function sanitizeProgressValue(value: unknown): unknown {
+  if (!isPlainRecord(value)) return value;
+  const progress: Record<string, unknown> = { ...value };
+  // أيام قضاء رمضان: صحيحان بسقف واجهتهما (stepper لحد ٣٦٥) والمنقضي
+  // ما يعدّيش الإجمالي؛ غياب الإجمالي معناه افتراضي العميل صفر
+  if ("qadaTotal" in progress) progress.qadaTotal = sanitizeIntInRange(progress.qadaTotal, 0, 365, 0);
+  if ("qadaDone" in progress) {
+    const total = typeof progress.qadaTotal === "number" ? progress.qadaTotal : 0;
+    progress.qadaDone = Math.min(sanitizeIntInRange(progress.qadaDone, 0, 365, 0), total);
+  }
+  // سنتا رمضان الهجريتان: صفر (لسه ما بدأش) أو سنة هجرية معقولة لعمر
+  // التطبيق، وغير كده صفر فتبدأ المتابعة من جديد زي العميل
+  for (const key of ["ramadanYear", "ramadanTrainYear"]) {
+    if (!(key in progress)) continue;
+    const v = progress[key];
+    progress[key] = isFiniteNumber(v) && Number.isInteger(v) && (v === 0 || (v >= 1300 && v <= 1700)) ? v : 0;
+  }
+  // آخر صفحة مقروءة في المصحف المصوّر: صفحة مصحف صحيحة ١–٦٠٤
+  if ("scanPage" in progress) progress.scanPage = sanitizeIntInRange(progress.scanPage, 1, 604, 1);
+  if ("khatmaPage" in progress) progress.khatmaPage = sanitizeIntInRange(progress.khatmaPage, 0, 604, 0);
+  // موضع المصحف: الشكل النهائي {surah, page} بس — أي حقل زائد (ayah
+  // قديمة أو غيرها) بيُسقط بإعادة البناء. سورة صحيحة ١–١١٤ وصفحة صحيحة
+  // صفر (غير مضبوطة) أو داخل نطاق سورتها الحقيقي (من صفحة بدايتها لآخر
+  // صفحة فيها آية منها في SURAH_LAST_PAGES)؛ شكل فاسد (سورة/صفحة غير
+  // صحيحة أو برّه ١–١١٤/٠–٦٠٤) بيرجع الكل لافتراضي العميل {1, 0}،
+  // وصفحة سليمة الشكل لكن برّه نطاق سورتها الحقيقي بتتصفّر وحدها
+  // فتفضل السورة المختارة من غير موضع مستحيل
+  if ("mushaf" in progress) {
+    const m = progress.mushaf;
+    const shapeValid = isPlainRecord(m)
+      && isFiniteNumber(m.surah) && Number.isInteger(m.surah) && m.surah >= 1 && m.surah <= 114
+      && isFiniteNumber(m.page) && Number.isInteger(m.page) && m.page >= 0 && m.page <= 604;
+    if (!shapeValid) {
+      progress.mushaf = { surah: 1, page: 0 };
+    } else {
+      const surah = (m as Record<string, unknown>).surah as number;
+      const page = (m as Record<string, unknown>).page as number;
+      const start = SURAH_START_PAGES[surah - 1] ?? 1;
+      const end = SURAH_LAST_PAGES[surah - 1] ?? start;
+      progress.mushaf = { surah, page: page === 0 || (page >= start && page <= end) ? page : 0 };
+    }
+  }
+  // تواريخ أيام منجزة/محتسبة: المستقبلي منها كان بيجمّد الحكم المبني
+  // عليها (تذكير كهف ما يجيش، عدّاد صلوات ما يتصفّرش، يوم كتكوت
+  // محتسب ما يتحسبش تاني) فبيُستبعد
+  sanitizePastDateField(progress, "kahfReadDate");
+  sanitizePastDateField(progress, "salawatDate");
+  if ("comp" in progress) {
+    if (!isPlainRecord(progress.comp)) {
+      progress.comp = {};
+    } else {
+      const comp: Record<string, unknown> = { ...progress.comp };
+      sanitizePastDateField(comp, "countedChickDate");
+      sanitizePastDateField(comp, "perfectChickDate");
+      // عدّادات المنافسة بنفس سقوف quiz (نقاط الأسبوع مليون والمجموع
+      // عشرة ملايين وباقي عدّادات الأسبوع مليون) وweekKey تاريخ حقيقي
+      // موحّد غير مستقبلي بعد بكرة UTC — كانت بتعدي كما هي فتقدر تتخزن
+      // قيم مستحيلة تبقى أساس تحقق لوحة الصدارة الخادمي. الغايب يفضل
+      // غايبًا والعميل بيدمج افتراضياته.
+      if ("weekPoints" in comp) comp.weekPoints = sanitizeCappedCounter(comp.weekPoints, 1000000);
+      if ("totalPoints" in comp) comp.totalPoints = sanitizeCappedCounter(comp.totalPoints, 10000000);
+      for (const k of ["weekChickPerfect", "weekWird", "weekRounds", "weekStories", "weekChallenge", "countedChick", "countedRounds", "countedStories"]) {
+        if (k in comp) comp[k] = sanitizeCappedCounter(comp[k], 1000000);
+      }
+      if ("weekKey" in comp) {
+        const canon = canonSanitizeDateKey(comp.weekKey);
+        comp.weekKey = canon && !isFutureBeyondTomorrowUtc(canon) ? canon : "";
+      }
+      if ("hidden" in comp) comp.hidden = comp.hidden === true;
+      if ("weekDone" in comp) comp.weekDone = comp.weekDone === true;
+      progress.comp = comp;
+    }
+  }
+  // أيام الورد المنجزة: تواريخ حقيقية موحّدة بلا تكرار ولا مستقبل
+  // (بعد بكرة UTC) ومرتبة زمنيًا — زي العميل عند التحميل
+  if ("wirdDone" in progress) {
+    progress.wirdDone = [...new Set((Array.isArray(progress.wirdDone) ? progress.wirdDone : [])
+      .map((x) => canonSanitizeDateKey(x))
+      .filter((x): x is string => x !== null && !isFutureBeyondTomorrowUtc(x)))]
+      .sort((a, b) => {
+        const [ay = 1970, am = 1, ad = 1] = a.split("-").map(Number);
+        const [by = 1970, bm = 1, bd = 1] = b.split("-").map(Number);
+        return Date.UTC(ay, am - 1, ad) - Date.UTC(by, bm - 1, bd);
+      });
+  }
+  // أيام رمضان ١–٣٠ بس بمفاتيح موحّدة («01» بتبقى «1»)، وكل يوم مفاتيح
+  // f/t/h/w الصريحة true بس — «yes» والزائد واليوم الفارغ بيُسقطوا
+  if ("ramadanDays" in progress) {
+    const cleanRamadan: Record<string, { f?: boolean; t?: boolean; h?: boolean; w?: boolean }> = {};
+    if (isPlainRecord(progress.ramadanDays)) {
+      for (const [k, v] of Object.entries(progress.ramadanDays)) {
+        if (!/^\s*\d{1,2}\s*$/.test(k) || !isPlainRecord(v)) continue;
+        const dn = Number(k);
+        if (dn < 1 || dn > 30) continue;
+        const day: { f?: boolean; t?: boolean; h?: boolean; w?: boolean } = {};
+        if (v.f === true) day.f = true;
+        if (v.t === true) day.t = true;
+        if (v.h === true) day.h = true;
+        if (v.w === true) day.w = true;
+        if (Object.keys(day).length > 0) cleanRamadan[String(dn)] = day;
+      }
+    }
+    progress.ramadanDays = cleanRamadan;
+  }
+  // «قطار رمضان»: محطات ١–٣٠ بمفاتيح موحّدة وتواريخ حقيقية غير مستقبلية
+  if ("ramadanTrainDone" in progress) {
+    const cleanTrain: Record<string, string> = {};
+    if (isPlainRecord(progress.ramadanTrainDone)) {
+      for (const [k, v] of Object.entries(progress.ramadanTrainDone)) {
+        if (!/^\s*\d{1,2}\s*$/.test(k)) continue;
+        const n = Number(k);
+        const dv = canonSanitizeDateKey(v);
+        if (n >= 1 && n <= 30 && dv && !isFutureBeyondTomorrowUtc(dv)) cleanTrain[String(n)] = dv;
+      }
+    }
+    progress.ramadanTrainDone = cleanTrain;
+  }
+  // «رحلة النور» و«سنة اليوم»: تنقية خادمية موازية لتنقية العميل عند
+  // التحميل حرفيًا (App.tsx) — كانتا بيعدّوا كما هما فبيتخزّنوا
+  // ويتصدّروا ويستوردوا بمعرّفات/تواريخ فاسدة أو مستقبلية. رحلة النور
+  // محطاتها j01–j48 بس (مرآة dar-salam-journey.tsx) وقيمها تواريخ
+  // حقيقية موحّدة، وسنة اليوم مفاتيحها تواريخ حقيقية موحّدة وقيمها
+  // معرّفات سنن أصلية (SUNAN_ITEMS في data.ts: sunan-1 لحد sunan-23،
+  // تتحدّث هنا مع العميل لو زادت) أو custom- بصيغة العميل المحدودة.
+  // اختلافان مقصودان عن العميل: «المستقبلي» هنا بعد بكرة UTC (سماح
+  // فارق المنطقة الزمنية المعتاد في الملف) لا بعد يوم الجهاز، فتاريخ
+  // بكرة UTC بيعدي هنا والعميل بيسقطه لو لسه مستقبلي عنده؛ وسنة قبل
+  // ١٠٠ بتتسقط زي canonDateKey عند العميل (منشئ Date المحلي بيحوّلها
+  // لـ١٩٠٠+) رغم إن canonSanitizeDateKey العامة بتقبلها. العميل ما
+  // بيفرضش حد عدد/حجم فوق كده (رحلة النور محكومة بمعرّفاتها الـ٤٨،
+  // وسنة اليوم يوم لكل تاريخ فتاريخها الشرعي بيطول مع العمر) فلا سقف
+  // إضافي هنا يحذف قيمًا شرعية — حد حجم progressJson الكلي هو الحارس.
+  const canonJourneySunnahDate = (v: unknown): string | null => {
+    const canon = canonSanitizeDateKey(v);
+    if (!canon || isFutureBeyondTomorrowUtc(canon)) return null;
+    return Number(canon.split("-")[0]) >= 100 ? canon : null;
+  };
+  if ("journeyDone" in progress) {
+    const cleanJourney: Record<string, string> = {};
+    if (isPlainRecord(progress.journeyDone)) {
+      for (const [k, v] of Object.entries(progress.journeyDone)) {
+        const dv = canonJourneySunnahDate(v);
+        if (/^j(0[1-9]|[1-3]\d|4[0-8])$/.test(k) && dv) cleanJourney[k] = dv;
+      }
+    }
+    progress.journeyDone = cleanJourney;
+  }
+  if ("sunnahDone" in progress) {
+    const sunnahIds = new Set(Array.from({ length: 23 }, (_, i) => `sunan-${i + 1}`));
+    const cleanSunnah: Record<string, string> = {};
+    if (isPlainRecord(progress.sunnahDone)) {
+      for (const [k, v] of Object.entries(progress.sunnahDone)) {
+        const dk = canonJourneySunnahDate(k);
+        if (dk && typeof v === "string" && (sunnahIds.has(v) || /^custom-[a-z0-9-]{1,70}$/i.test(v))) {
+          cleanSunnah[dk] = v;
+        }
+      }
+    }
+    progress.sunnahDone = cleanSunnah;
+  }
+  // حالة التراجع عن آخر تسجيل ختمة: بلا بصمة نصية غير فارغة مفيش تراجع
+  // أصلًا (null)، والقضاء المعلّق ١–٣٦٥٠ مقربًا وإلا صفر، وموضع الورد
+  // يوم ١–٣٦٥٠ وصفحة ١–٦٠٤ وإلا null، والبصمة مقصوصة عند ٥٠٠ حرف
+  if ("khatmaUndo" in progress) {
+    const ku = progress.khatmaUndo;
+    if (!isPlainRecord(ku) || typeof ku.sig !== "string" || !ku.sig) {
+      progress.khatmaUndo = null;
+    } else {
+      const stop = isPlainRecord(ku.wirdStop) ? ku.wirdStop : null;
+      progress.khatmaUndo = {
+        pendingQada: isFiniteNumber(ku.pendingQada) && ku.pendingQada >= 1 && ku.pendingQada <= 3650
+          ? Math.round(ku.pendingQada) : 0,
+        wirdStop: stop && isFiniteNumber(stop.day) && isFiniteNumber(stop.page)
+          && stop.day >= 1 && stop.day <= 3650 && stop.page >= 1 && stop.page <= 604
+          ? { day: Math.round(stop.day), page: Math.round(stop.page) } : null,
+        sig: ku.sig.slice(0, 500),
+      };
+    }
+  }
+  // عدّاد «صلّوا عليه»: اليوم بسقف مليون والمجموع بسقف عشرة ملايين،
+  // والهدف اليومي من قائمته المعروضة بس وإلا الافتراضي ١٠٠
+  if ("salawatToday" in progress) progress.salawatToday = sanitizeCappedCounter(progress.salawatToday, 1000000);
+  if ("salawatTotal" in progress) progress.salawatTotal = sanitizeCappedCounter(progress.salawatTotal, 10000000);
+  if ("salawatGoal" in progress) {
+    progress.salawatGoal = progress.salawatGoal === 100 || progress.salawatGoal === 300
+      || progress.salawatGoal === 500 || progress.salawatGoal === 1000 ? progress.salawatGoal : 100;
+  }
+  // عدّادات وحالة «مسابقات دينية» (التفاصيل في sanitizeQuizProgress)
+  if ("quiz" in progress) progress.quiz = sanitizeQuizProgress(progress.quiz);
+  return stripLegacyMushafBookmarks(progress);
+}
+function sanitizeProgressJson(raw: string): string {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isPlainRecord(parsed) ? JSON.stringify(sanitizeProgressValue(parsed)) : "{}";
+  } catch {
+    return "{}";
+  }
+}
+
+// [prefs-sanitize:start]
+// افتراضيات أوقات التذكير من DEFAULT_PREFS في العميل حرفيًا.
+const PREFS_TIME_DEFAULTS: Record<string, string> = {
+  morningTime: "05:30",
+  eveningTime: "17:30",
+  wakeTime: "05:00",
+  sleepTime: "22:30",
+  duhaTime: "08:00",
+  mulkTime: "21:30",
+  wirdTime: "20:00",
+  qiyamTime: "02:00",
+  kahfTime: "09:00",
+  fastingTime: "20:00",
+};
+// مفاتيح بوليانية بافتراضي كل حقل في العميل: قيمة غير بوليانية (نص/رقم
+// من بيانات تالفة) كانت بتتحسب مفعّلة بمجرد وجودها
+const PREFS_BOOLEAN_DEFAULTS: Record<string, boolean> = {
+  notifMorning: true, notifAzkarEvening: true, notifWird: true,
+  notifWake: true, notifSleep: true, notifDuha: true, notifMulk: true,
+  azkarSound: true, floatAlerts: true, prayerNotify: true,
+  adhanEnabled: true, prayerDst: false, prayerVibrate: false,
+  timeFormat24: false, iftarAlarm: true, suhoorAlarm: true,
+  alarmsRamadanOnly: false, bubbleHidden: false, bubbleOff: false,
+  overlayAlerts: false, iqamaEnabled: false, fajrExtraAlarm: false,
+  mushafPackInstalled: false,
+};
+// مفاتيح «المقفول صراحةً بس مقفول» في العميل (القيمة !== false): الغايب
+// أو التالف شغّال، فغير البولياني بيبقى true لا افتراضيًا آخر
+const PREFS_ON_UNLESS_FALSE = ["notificationTone", "duaAfterAdhan", "notifKahf", "notifFasting"];
+// مفاتيح «المفعّل صراحةً بس مفعّل» في العميل (القيمة === true)
+const PREFS_ON_ONLY_TRUE = ["notifQiyam", "notifSalawat", "onboardingDone"];
+// مدد الدقائق بخيارات واجهاتها وافتراضي كل حقل، زي sanitizeMinuteOption
+const PREFS_MINUTE_OPTIONS: Record<string, { options: number[]; fallback: number }> = {
+  prayerNotifyMinutes: { options: [5, 10, 15, 20, 30], fallback: 10 },
+  suhoorAlarmMinutes: { options: [15, 30, 45, 60, 90], fallback: 30 },
+  iqamaMinutes: { options: [10, 15, 20, 25, 30], fallback: 20 },
+  fajrExtraMinutes: { options: [5, 10, 15, 20, 30], fallback: 15 },
+  khutbaMinutes: { options: [15, 20, 30, 45, 60], fallback: 30 },
+};
+// معرّفات معروفة من قوائم العميل: مدن مصر والعالم (ALL_CITIES)، طرق
+// الحساب (CALC_METHODS)، المؤذنون (MUEZZIN_VOICES)، قرّاء المكتبة
+// الصوتية (RECITERS) — الغريب بيرجع لافتراضي الحقل زي العميل
+const PREFS_CITY_IDS = new Set((
+  "cairo giza alexandria port-said suez ismailia mansoura tanta zagazig damietta " +
+  "kafr-el-sheikh benha shibin damanhur faiyum beni-suef minya asyut sohag qena luxor aswan " +
+  "hurghada marsa-matrouh arish makkah madinah riyadh jeddah dubai abu-dhabi doha kuwait-city " +
+  "manama muscat amman jerusalem beirut damascus baghdad khartoum tripoli tunis algiers rabat " +
+  "istanbul ankara kuala-lumpur jakarta london paris berlin madrid new-york toronto"
+).split(" "));
+const PREFS_METHOD_IDS = new Set([
+  "egyptian", "umm-al-qura", "mwl", "isna", "kuwait", "qatar", "dubai", "turkey", "hanafi",
+]);
+const PREFS_ADHAN_VOICE_IDS = new Set((
+  "afasy refaat makkah madinah husary mustafa suraihi minshawi abdulbasit banna tablawi nuayna " +
+  "tobar omran naqshbandi ali-mulla essam-bukhari ahmed-nahhas maher-muaiqly ghamdi dosari qatami " +
+  "fares-abbad raad-kurdi islam-sobhi"
+).split(" "));
+const PREFS_RECITER_IDS = new Set((
+  "r112m112 r118m118 r51m51 r123m123 r102m102 r54m54 r31m31 r30m30 r92m92 r86m86 r81m81 r74m74 " +
+  "r1m1 r5m5 r109m109 r20m20 r12m12 r112m113 r118m119 r51m53 r121m122 r106m10912 r10m10 r102m133 " +
+  "r106m106 r107m107 r108m108 r109m320 r110m110 r111m111 r112m114 r115m210 r115m115 r116m117 " +
+  "r116m116 r118m270 r118m269 r118m120 r121m121 r125m288 r125m125 r126m126 r127m127 r129m196 " +
+  "r129m182 r129m180 r129m129 r13m13 r134m134 r136m136 r138m138 r139m139 r14m14 r149m149 r151m151 " +
+  "r152m152 r159m159 r16m16 r160m160 r161m161 r163m163 r164m164 r165m165 r17m17 r178m232 r178m178 " +
+  "r18m18 r181m181 r193m193 r197m197 r198m198 r201m201 r201m199 r202m202 r203m203 r206m206 " +
+  "r208m208 r21m21 r211m211 r21136m10914 r21148m10915 r21181m340 r21182m10904 r21183m10905 " +
+  "r21184m10906 r21186m10908 r21187m10909 r21193m10913 r21196m10917 r21197m10918 r21199m10920 " +
+  "r212m212 r21201m10922 r21202m10923 r21203m10925 r21204m10926 r217m217 r219m219 r22m22 r221m221 " +
+  "r225m225 r229m229 r230m230 r236m236 r237m287 r24m24 r243m243 r244m244 r245m245 r248m248 r25m25 " +
+  "r250m250 r251m251 r252m252 r254m254 r256m256 r257m257 r259m259 r260m260 r265m301 r265m285 " +
+  "r265m280 r265m279 r265m278 r265m276 r265m265 r267m267 r268m268 r27m27 r271m271 r272m296 r273m273 " +
+  "r274m274 r275m275 r277m277 r278m289 r279m291 r280m292 r281m293 r282m294 r283m295 r284m297 " +
+  "r285m298 r286m299 r287m302 r288m303 r290m306 r3m3 r300m300 r301m307 r302m314 r304m316 r32m32 " +
+  "r33m33 r36m36 r38m38 r39m330 r39m329 r39m328 r39m327 r39m326 r39m325 r39m324 r39m323 r39m322 " +
+  "r39m39 r4m4 r40m40 r42m42 r43m43 r44m44 r46m46 r47m283 r48m48 r49m49 r50m50 r51m52 r55m55 " +
+  "r56m56 r58m58 r59m59 r6m6 r60m60 r61m61 r62m62 r63m63 r64m258 r64m65 r64m64 r66m66 r67m67 " +
+  "r69m69 r70m70 r71m71 r72m72 r74m305 r74m75 r76m76 r77m77 r78m78 r79m282 r8m8 r80m80 r87m87 " +
+  "r88m88 r89m89 r9m9 r91m91 r93m93 r95m95 r96m96 r97m97 r98m284"
+).split(" "));
+const PREFS_FASTING_KIND_KEYS = [
+  "monThu", "white", "shawwal", "arafah", "ashura", "tasua", "muharram", "shaban", "dhulHijjah",
+];
+function isValidPrefsTime(v: unknown): boolean {
+  if (typeof v !== "string") return false;
+  const m = /^(\d{1,2}):(\d{2})$/.exec(v);
+  return !!m && Number(m[1]) <= 23 && Number(m[2]) <= 59;
+}
+// تاريخ ختمة زي dateKey في khatma.ts: حقيقي وسنة معقولة لخطة قراءة
+// (٢٠٠٠–٢١٠٠) وموحّد بلا أصفار بادئة، والفاسد فارغ
+function sanitizeKhatmaDateKey(v: unknown): string {
+  const canon = canonSanitizeDateKey(v);
+  if (!canon) return "";
+  const y = Number(canon.split("-")[0]);
+  return y >= 2000 && y <= 2100 ? canon : "";
+}
+function sanitizeKhatmaDateField(obj: Record<string, unknown>, key: string): void {
+  if (key in obj) obj[key] = sanitizeKhatmaDateKey(obj[key]);
+}
+// أرقام أيام/أجزاء منقّاة زي cleanNums في khatma.ts: داخل النطاق،
+// مقربّة، فريدة، مرتبة، وبسقف عدد
+function sanitizeKhatmaNums(v: unknown, min: number, max: number, limit: number): number[] {
+  return [...new Set((Array.isArray(v) ? v : [])
+    .filter((x): x is number => isFiniteNumber(x) && x >= min && x <= max)
+    .map(Math.round))].sort((a, b) => a - b).slice(0, limit);
+}
+function sanitizeKhatmaStreak(v: unknown): number {
+  return isFiniteNumber(v) && v > 0 ? Math.min(36500, Math.floor(v)) : 0;
+}
+function sanitizePrefsKhatma(raw: unknown): unknown {
+  // ختمة مش كائن عادي مفيهاش تقدم يتحفظ: كائن فارغ والعميل يدمج افتراضيه
+  if (!isPlainRecord(raw)) return {};
+  const k: Record<string, unknown> = { ...raw };
+  for (const key of ["start", "lastDay", "todayDone", "targetDate", "planStart", "pausedAt", "completedAt"]) {
+    sanitizeKhatmaDateField(k, key);
+  }
+  // مدة الخطة ١–٦٠٤ (افتراضي ٣٠) وصفحات اليوم يتعاد حسابها منها، وأول
+  // صفحة في المقطع ١–٦٠٤، والجزء الحالي ١–٣٠ — بدلالات khatma.ts
+  let planDays = 30;
+  if ("days" in k) {
+    const v = isFiniteNumber(k.days) ? Math.round(k.days) : 30;
+    planDays = v < 1 ? 30 : Math.min(604, v);
+    k.days = planDays;
+  }
+  if ("pagesPerDay" in k) k.pagesPerDay = Math.max(1, Math.floor(604 / planDays));
+  if ("segFromPage" in k) {
+    k.segFromPage = isFiniteNumber(k.segFromPage)
+      ? Math.max(1, Math.min(604, Math.round(k.segFromPage))) : 1;
+  }
+  if ("juz" in k) {
+    k.juz = isFiniteNumber(k.juz) && k.juz >= 1 && k.juz <= 30 ? Math.round(k.juz) : 1;
+  }
+  if ("doneJuz" in k) k.doneJuz = sanitizeKhatmaNums(k.doneJuz, 1, 30, 30);
+  if ("doneDays" in k) k.doneDays = sanitizeKhatmaNums(k.doneDays, 1, 3650, 4000);
+  if ("missed" in k) {
+    k.missed = (Array.isArray(k.missed) ? k.missed : [])
+      .filter((m): m is Record<string, unknown> => isPlainRecord(m) && typeof m.day === "number")
+      .map((m) => ({ ...m, day: Math.round(m.day as number), qada: m.qada === true }))
+      .filter((m) => (m.day as number) >= 1 && (m.day as number) <= 3650)
+      .slice(0, 4000);
+  }
+  if ("streak" in k) k.streak = sanitizeKhatmaStreak(k.streak);
+  if ("bestStreak" in k) {
+    // أفضل سلسلة ما تنزلش عن الحالية المنقّاة زي العميل
+    const streak = typeof k.streak === "number" ? k.streak : 0;
+    k.bestStreak = Math.max(streak, sanitizeKhatmaStreak(k.bestStreak));
+  }
+  if ("intention" in k) {
+    k.intention = typeof k.intention === "string" ? k.intention.slice(0, 200) : "";
+  }
+  if ("pendingQada" in k) {
+    k.pendingQada = isFiniteNumber(k.pendingQada) && k.pendingQada >= 1 && k.pendingQada <= 3650
+      ? Math.round(k.pendingQada) : 0;
+  }
+  if ("completionArchived" in k) k.completionArchived = k.completionArchived === true;
+  if ("wirdStop" in k && k.wirdStop !== null) {
+    const stop = k.wirdStop;
+    k.wirdStop = isPlainRecord(stop) && isFiniteNumber(stop.day) && isFiniteNumber(stop.page)
+      && stop.day >= 1 && stop.day <= 3650 && stop.page >= 1 && stop.page <= 604
+      ? { ...stop, day: Math.round(stop.day), page: Math.round(stop.page) }
+      : null;
+  }
+  // خطة نشطة بلا تاريخ بداية صالح بتتقفل وإيقاف مؤقت بلا يوم إيقاف
+  // صالح بيتلغي، من غير مسح أي تقدم صالح تاني
+  if ("active" in k) k.active = k.active === true && sanitizeKhatmaDateKey(k.start) !== "";
+  if ("paused" in k) k.paused = k.paused === true && sanitizeKhatmaDateKey(k.pausedAt) !== "";
+  if ("history" in k) {
+    // سجل ختمة سابقة نهايته فاسدة/غايبة بيُسقط، وآخر ٢٠٠ سجل بس،
+    // ومدتاه بسقف ٣٦٥٠ ونيته ٢٠٠ حرف — زي العميل
+    k.history = (Array.isArray(k.history) ? k.history : [])
+      .filter(isPlainRecord)
+      .map((h) => ({
+        ...h,
+        start: sanitizeKhatmaDateKey(h.start),
+        end: sanitizeKhatmaDateKey(h.end),
+        days: isFiniteNumber(h.days) && h.days >= 1 ? Math.min(3650, Math.round(h.days)) : 30,
+        actualDays: isFiniteNumber(h.actualDays) && h.actualDays >= 1 ? Math.min(3650, Math.round(h.actualDays)) : 30,
+        intention: typeof h.intention === "string" ? h.intention.slice(0, 200) : "",
+      }))
+      .filter((h) => h.end !== "")
+      .slice(-200);
+  }
+  if ("adjustLog" in k) {
+    // آخر ٢٠ تظبيطًا، وصفحة البدء ١–٦٠٤، والأيام قبل كل تظبيط منقّاة
+    k.adjustLog = (Array.isArray(k.adjustLog) ? k.adjustLog : [])
+      .filter(isPlainRecord)
+      .map((a) => ({
+        ...a,
+        date: sanitizeKhatmaDateKey(a.date),
+        fromPage: isFiniteNumber(a.fromPage) ? Math.max(1, Math.min(604, Math.round(a.fromPage))) : 1,
+        prevDoneDays: sanitizeKhatmaNums(a.prevDoneDays, 1, 3650, 4000),
+      }))
+      .slice(-20);
+  }
+  if ("lastAction" in k && k.lastAction !== null) {
+    const action = k.lastAction;
+    const days = isPlainRecord(action) ? sanitizeKhatmaNums(action.days, 1, 3650, 4000) : [];
+    if (!isPlainRecord(action)
+      || (action.kind !== "wird" && action.kind !== "qada" && action.kind !== "qadaAll")
+      || days.length === 0) {
+      k.lastAction = null;
+    } else {
+      const clean: Record<string, unknown> = {
+        ...action,
+        days,
+        prevStreak: sanitizeKhatmaStreak(action.prevStreak),
+        prevLastDay: sanitizeKhatmaDateKey(action.prevLastDay),
+        prevTodayDone: sanitizeKhatmaDateKey(action.prevTodayDone),
+        date: sanitizeKhatmaDateKey(action.date),
+      };
+      // غياب أفضل سلسلة سابقة = غير معروف فتفضل غايبة، والفاسدة تُسقط
+      // لغيابها، والصفر الصريح يفضل صفرًا
+      if ("prevBestStreak" in clean) {
+        if (isFiniteNumber(action.prevBestStreak)) {
+          clean.prevBestStreak = Math.min(36500, Math.max(0, Math.floor(action.prevBestStreak)));
+        } else {
+          delete clean.prevBestStreak;
+        }
+      }
+      k.lastAction = clean;
+    }
+  }
+  return k;
+}
+function sanitizePrefsValue(value: unknown): unknown {
+  if (!isPlainRecord(value)) return value;
+  const prefs: Record<string, unknown> = { ...value };
+  for (const [key, fallback] of Object.entries(PREFS_TIME_DEFAULTS)) {
+    if (key in prefs && !isValidPrefsTime(prefs[key])) prefs[key] = fallback;
+  }
+  for (const [key, fallback] of Object.entries(PREFS_BOOLEAN_DEFAULTS)) {
+    if (key in prefs && typeof prefs[key] !== "boolean") prefs[key] = fallback;
+  }
+  for (const key of PREFS_ON_UNLESS_FALSE) {
+    if (key in prefs) prefs[key] = prefs[key] !== false;
+  }
+  for (const key of PREFS_ON_ONLY_TRUE) {
+    if (key in prefs) prefs[key] = prefs[key] === true;
+  }
+  if ("dark" in prefs) {
+    prefs.dark = prefs.dark === true ? true : prefs.dark === false ? false : null;
+  }
+  // مقاييس الخط بنطاقات واجهاتها، وحجم صوت الأذان ٠–١
+  if ("fontScale" in prefs) {
+    prefs.fontScale = isFiniteNumber(prefs.fontScale) && prefs.fontScale >= 0.8 && prefs.fontScale <= 1.6
+      ? prefs.fontScale : 1;
+  }
+  if ("mushafFontScale" in prefs) {
+    prefs.mushafFontScale = isFiniteNumber(prefs.mushafFontScale)
+      && prefs.mushafFontScale >= 0.8 && prefs.mushafFontScale <= 1.45 ? prefs.mushafFontScale : 1;
+  }
+  if ("mushafTheme" in prefs) {
+    prefs.mushafTheme = prefs.mushafTheme === "cream" || prefs.mushafTheme === "white"
+      || prefs.mushafTheme === "night" ? prefs.mushafTheme : "cream";
+  }
+  if ("adhanVolume" in prefs) {
+    prefs.adhanVolume = isFiniteNumber(prefs.adhanVolume) && prefs.adhanVolume >= 0 && prefs.adhanVolume <= 1
+      ? prefs.adhanVolume : 1;
+  }
+  // تقديم/تأخير الأذان بيُقرّب وبيقف عند ±٣٠ دقيقة، والهجري يوم واحد
+  if ("adhanOffsetMinutes" in prefs) {
+    prefs.adhanOffsetMinutes = isFiniteNumber(prefs.adhanOffsetMinutes)
+      ? Math.max(-30, Math.min(30, Math.round(prefs.adhanOffsetMinutes))) : 0;
+  }
+  if ("hijriOffsetDays" in prefs) {
+    prefs.hijriOffsetDays = prefs.hijriOffsetDays === -1 || prefs.hijriOffsetDays === 1
+      ? prefs.hijriOffsetDays : 0;
+  }
+  for (const [key, { options, fallback }] of Object.entries(PREFS_MINUTE_OPTIONS)) {
+    if (key in prefs) {
+      prefs[key] = typeof prefs[key] === "number" && options.includes(prefs[key]) ? prefs[key] : fallback;
+    }
+  }
+  // iftarAlarmMinutes حقل توافق بلا واجهة: نطاق معقول بس
+  if ("iftarAlarmMinutes" in prefs) {
+    prefs.iftarAlarmMinutes = isFiniteNumber(prefs.iftarAlarmMinutes)
+      && prefs.iftarAlarmMinutes >= 0 && prefs.iftarAlarmMinutes <= 180 ? prefs.iftarAlarmMinutes : 10;
+  }
+  // طوابع محفوظة: رقم موجب ولا أبعد من يوم قدام (فارق ساعة جهاز) —
+  // قيمة مستقبلية ضخمة كانت بتجمّد الحكم المبني عليها على طول
+  const stampCap = Date.now() + 86400000;
+  for (const key of ["permSnoozeAt", "permBannerDismissedAt", "permSeenAt", "permAllGrantedAt", "bubbleSeenBroadcastAt"]) {
+    if (key in prefs) {
+      prefs[key] = isFiniteNumber(prefs[key]) && prefs[key] > 0 && prefs[key] <= stampCap ? prefs[key] : 0;
+    }
+  }
+  if ("bubbleSeenDay" in prefs) prefs.bubbleSeenDay = canonSanitizeDateKey(prefs.bubbleSeenDay) ?? "";
+  // إحداثيات فقاعة معقولة بس: قيمة ضخمة كانت بتخفيها برّه الشاشة على طول
+  if ("bubblePos" in prefs && prefs.bubblePos !== null) {
+    const bp = prefs.bubblePos;
+    if (!isPlainRecord(bp) || !isFiniteNumber(bp.x) || !isFiniteNumber(bp.y)
+      || Math.abs(bp.x) > 10000 || Math.abs(bp.y) > 10000) {
+      prefs.bubblePos = null;
+    }
+  }
+  // تذكير الصلاة على النبي: مرات من خياراته وأيام معروفة بس بلا تكرار
+  if ("salawatTimes" in prefs) {
+    prefs.salawatTimes = prefs.salawatTimes === 1 || prefs.salawatTimes === 2
+      || prefs.salawatTimes === 3 || prefs.salawatTimes === 5 ? prefs.salawatTimes : 3;
+  }
+  if ("salawatDays" in prefs) {
+    prefs.salawatDays = [...new Set((Array.isArray(prefs.salawatDays) ? prefs.salawatDays : [])
+      .filter((d): d is string => d === "sat" || d === "sun" || d === "mon" || d === "tue"
+        || d === "wed" || d === "thu" || d === "fri"))];
+  }
+  if ("preAlertSet" in prefs) {
+    prefs.preAlertSet = prefs.preAlertSet === "b" ? "b" : "a";
+  }
+  // مفاتيح أنواع الصيام: المقفول صراحةً بس مقفول، والغايب يفضل غايبًا
+  if ("fastingKinds" in prefs) {
+    if (!isPlainRecord(prefs.fastingKinds)) {
+      prefs.fastingKinds = Object.fromEntries(PREFS_FASTING_KIND_KEYS.map((key) => [key, true]));
+    } else {
+      const kinds: Record<string, unknown> = { ...prefs.fastingKinds };
+      for (const key of PREFS_FASTING_KIND_KEYS) {
+        if (key in kinds) kinds[key] = kinds[key] !== false;
+      }
+      prefs.fastingKinds = kinds;
+    }
+  }
+  // تنبيه كل صلاة لوحدها: غير البولياني شغّال زي العميل، والغايب غايب
+  if ("prayerAlerts" in prefs) {
+    if (!isPlainRecord(prefs.prayerAlerts)) {
+      prefs.prayerAlerts = { fajr: true, dhuhr: true, asr: true, maghrib: true, isha: true };
+    } else {
+      const alerts: Record<string, unknown> = { ...prefs.prayerAlerts };
+      for (const key of ["fajr", "dhuhr", "asr", "maghrib", "isha"]) {
+        if (key in alerts && typeof alerts[key] !== "boolean") alerts[key] = true;
+      }
+      prefs.prayerAlerts = alerts;
+    }
+  }
+  // مدينة مخصصة: اسم مقصوص المسافات بحد ٨٠ حرفًا وإحداثيات حقيقية وtz
+  // في نطاق الأرض، والحقول الزائدة تُسقط — أي جزء فاسد بيسقط المدينة
+  // كلها لـnull فترجع المواقيت والقبلة للمدينة المختارة/الافتراضية
+  if ("prayerCustomCity" in prefs && prefs.prayerCustomCity !== null) {
+    const cc = prefs.prayerCustomCity;
+    const valid = isPlainRecord(cc)
+      && typeof cc.name === "string" && cc.name.trim() !== ""
+      && isFiniteNumber(cc.lat) && cc.lat >= -90 && cc.lat <= 90
+      && isFiniteNumber(cc.lng) && cc.lng >= -180 && cc.lng <= 180
+      && (cc.tz === undefined || (isFiniteNumber(cc.tz) && cc.tz >= -12 && cc.tz <= 14));
+    prefs.prayerCustomCity = valid
+      ? {
+        name: (cc as Record<string, unknown>).name as string,
+        lat: (cc as Record<string, unknown>).lat,
+        lng: (cc as Record<string, unknown>).lng,
+        ...(typeof (cc as Record<string, unknown>).tz === "number"
+          ? { tz: (cc as Record<string, unknown>).tz } : {}),
+      }
+      : null;
+    if (valid) {
+      const clean = prefs.prayerCustomCity as Record<string, unknown>;
+      clean.name = (clean.name as string).trim().slice(0, 80).trimEnd();
+    }
+  }
+  // قيم معدودة بمعرّفات معروفة بس: الغريب كان بيقع لبديل صامت في
+  // الحساب ويفضل محفوظًا غلط في الاختيار المعروض، و«custom» من غير
+  // مدينة مخصصة صالحة بترجع للقاهرة بدل اختيار معلّق بلا مدينة
+  if ("prayerCity" in prefs) {
+    const city = prefs.prayerCity;
+    if (city === "custom") {
+      if (!isPlainRecord(prefs.prayerCustomCity)) prefs.prayerCity = "cairo";
+    } else if (typeof city !== "string" || !PREFS_CITY_IDS.has(city)) {
+      prefs.prayerCity = "cairo";
+    }
+  }
+  // إحداثيات «موقعي» ما تعيشش مع مدينة يدوية (أو غايبة = الافتراضية):
+  // لو المدينة المختارة مش «custom» فالمدينة المخصصة بتتصفّر، فلا تفضل
+  // إحداثيات قديمة محفوظة/مصدّرة ترجع تحيي موضعًا المستخدم سابه
+  if ("prayerCustomCity" in prefs && prefs.prayerCity !== "custom") {
+    prefs.prayerCustomCity = null;
+  }
+  if ("prayerMethod" in prefs
+    && (typeof prefs.prayerMethod !== "string" || !PREFS_METHOD_IDS.has(prefs.prayerMethod))) {
+    prefs.prayerMethod = "egyptian";
+  }
+  if ("adhanVoice" in prefs
+    && (typeof prefs.adhanVoice !== "string" || !PREFS_ADHAN_VOICE_IDS.has(prefs.adhanVoice))) {
+    prefs.adhanVoice = "afasy";
+  }
+  if ("audioReciter" in prefs
+    && (typeof prefs.audioReciter !== "string" || !PREFS_RECITER_IDS.has(prefs.audioReciter))) {
+    prefs.audioReciter = "r112m112";
+  }
+  if ("khatma" in prefs) prefs.khatma = sanitizePrefsKhatma(prefs.khatma);
+  return prefs;
+}
+function sanitizePrefsJson(raw: string): string {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isPlainRecord(parsed) ? JSON.stringify(sanitizePrefsValue(parsed)) : "{}";
+  } catch {
+    return "{}";
+  }
+}
+// [prefs-sanitize:end]
+// [sanitize:end]
 
 // ---------- حسابات المستخدمين ----------
 // كلمات المرور لا تُحفظ نصًّا صريحًا أبدًا: تُشتق بصمة PBKDF2-SHA256 (١٠٠ ألف دورة)
@@ -98,14 +909,109 @@ function hasSecurityQuestion(row: { securityQuestion: string; securityAnswerHash
   return row.securityQuestion.trim() !== "" && row.securityAnswerHash !== "";
 }
 
-// نطاق البيانات: المفضلة والتقدم والإعدادات مربوطة بكل حساب على حدة.
-// رمز جلسة صالح → بيانات حسابه؛ وبلا رمز (أو رمز منتهٍ) → نطاق الضيف (0)،
-// فيفضل وضع الضيف شغال زي ما هو. محتوى الإدارة وحده عام ويُقرأ/يُحفظ دائمًا من نطاق الضيف.
-async function accountIdForToken(ctx: Ctx, token: string): Promise<number> {
-  if (!token) return schema.GUEST_ACCOUNT_ID;
+// نطاق البيانات: المفضلة والتقدم والإعدادات مربوطة بصاحبها على حدة،
+// وإشارة accountId بتحدد نوع النطاق:
+// - موجب: حساب مسجّل صاحب جلسة صالحة (معرّفات الحسابات تبدأ من 1).
+// - سالب: نطاق زائر مستقل لكل جهاز. العميل بيبعت للزائر توكنًا ثابتًا
+//   على جهازه بصيغة guest-<uuid>، والخادم بيشتق منه معرّف نطاق سالبًا
+//   حتميًا من بصمة SHA-256 (أول ٥٢ بت) — التوكن الخام نفسه مش محفوظ في
+//   أي جدول ولا جدول نطاقات جديد ولا ترحيل: أعمدة account_id الصحيحة
+//   الحالية بتستوعب السالب، وتصادمه مع حساب حقيقي مستحيل بالإشارة.
+//   حدود الاشتقاق: تصادم زائرين مختلفين في نفس النطاق احتمال عيد ميلاد
+//   على ٥٢ بت (≈٥٫٥×١٠^-٥ عند مليون زائر)، ومن يملك التوكن يملك النطاق
+//   (حامل التوكن زي جلسة الحساب)، ولا إلغاء/تدوير خادميًا ولا مسار حذف
+//   بيانات زائر — نطاق جهاز ضاع توكنه بيبقى يتيمًا غير قابل للوصول.
+// - صفر: لا نطاق. التوكن الفارغ بتاع عميل قديم ما بقاش يقرأ ولا يكتب
+//   ولا يصدّر ولا يستورد النطاق المشترك القديم 0 (بياناته مهجورة غير
+//   قابلة للنسبة لزائر بعينه، فلا ترحيل لها)، ومحتوى الإدارة وسجل أرشيف
+//   الخادم بس اللي لسه بيتحفظوا فيه كمشترك عام.
+// - توكن غير فارغ مش جلسة حية ومش guest-<uuid> سليم الصيغة (حساب
+//   اتحذف/خرج من جهاز تاني/جلسة ماتت/صيغة زائر فاسدة): توكن ميت —
+//   قراءاته افتراضية فارغة زي الفارغ بالظبط (لا تسريب من 0 ولا قفل
+//   لفتح التطبيق)، وكتاباته مرفوضة بخطأ جلسة منتهية زي ما كانت.
+// أفعال المسجلين فقط بترفض الزائر (السالب) زي الفارغ بالظبط: الزائر
+// مش حساب، وما بيظهرش في إحصاء الحسابات ولا قائمة الإدارة ولا اللوحتين.
+const SESSION_EXPIRED_ERROR = "انتهت الجلسة، سجّل الدخول من جديد";
+// رفض واضح لعميل قديم لسه بيبعت توكنًا فارغًا في فعل صريح من المستخدم
+// (تصدير/استيراد/تسجيل إشعارات): ما ينفعش نجاح بلا أثر يوهّمه إن ملفه
+// اتصدّر أو استُورد وهو ما حصلش. كتابات المزامنة الخلفية (إعدادات/
+// تقدم/مفضلة) بالعكس نجاح بلا أثر، عشان طابور مزامنة عميل قديم يفرغ
+// من غير إعادة محاولة للأبد وشارة معلّقة — ونسخه المحلية على جهازه زي
+// ما هي، الخادم بس ما بقاش بيخزّن في النطاق المشترك.
+const EMPTY_GUEST_TOKEN_ERROR = "العملية دي للزائر محتاجة تحديث التطبيق الأول — حدّث التطبيق أو سجّل الدخول وحاول تاني";
+const GUEST_TOKEN_RE = /^guest-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+// معرّف نطاق الزائر: -(أول ٥٢ بت من SHA-256 للتوكن المطبّع + 1)، في
+// النطاق [-2^52, -1] — عدد صحيح آمن في JS وSQLite، ومش صفر أبدًا.
+async function guestScopeIdForToken(token: string): Promise<number> {
+  const data = new TextEncoder().encode(`sayahdin-guest-scope-v1:${token.toLowerCase()}`);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+  let value = 0;
+  for (let i = 0; i < 6; i++) value = value * 256 + (digest[i] ?? 0);
+  value = value * 16 + ((digest[6] ?? 0) >> 4);
+  return -(value + 1);
+}
+// عمر جلسة الحساب: ٩٠ يومًا من إنشائها (sessions.created_at الموجود أصلًا،
+// فلا عمود انتهاء ولا ترحيل). التوكن المنتهي بيترفض وصفّه بيتحذف أول ما
+// يتقدّم، فيبقى توكنًا ميتًا زي جلسة خرجت. توكنات الزوار guest-<uuid> مش
+// جلسات خادمية أصلًا فمش بتتأثر. الجلسات القديمة اللي عدّى عليها ٩٠ يوم
+// قبل التعديل ده هتنتهي عند أول استخدام بعد نشره — ده المقصود.
+const SESSION_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
+function isSessionExpired(createdAt: Date, now: number = Date.now()): boolean {
+  return createdAt.getTime() + SESSION_MAX_AGE_MS <= now;
+}
+type AccountScope = {
+  accountId: number; // موجب حساب، سالب زائر، صفر فارغ/ميت (لا نطاق)
+  deadToken: boolean;
+  kind: "account" | "guest" | "empty" | "dead";
+};
+async function resolveAccountScope(ctx: Ctx, token: string): Promise<AccountScope> {
+  if (!token) return { accountId: schema.GUEST_ACCOUNT_ID, deadToken: false, kind: "empty" };
+  if (GUEST_TOKEN_RE.test(token)) {
+    return { accountId: await guestScopeIdForToken(token), deadToken: false, kind: "guest" };
+  }
   const db = ctx.db<typeof schema>();
   const sess = await db.select().from(schema.sessions).where(eq(schema.sessions.token, token));
-  return sess[0]?.accountId ?? schema.GUEST_ACCOUNT_ID;
+  const row = sess[0];
+  if (row && isSessionExpired(row.createdAt)) {
+    await db.delete(schema.sessions).where(eq(schema.sessions.token, token));
+    return { accountId: schema.GUEST_ACCOUNT_ID, deadToken: true, kind: "dead" };
+  }
+  const accountId = row?.accountId;
+  return accountId === undefined || accountId <= 0
+    ? { accountId: schema.GUEST_ACCOUNT_ID, deadToken: true, kind: "dead" }
+    : { accountId, deadToken: false, kind: "account" };
+}
+// صف جلسة حي لتوكن حساب، أو null لو مفيش جلسة أو انتهت (المنتهية بتتحذف).
+// للأفعال اللي بتقرأ sessions مباشرة بدل resolveAccountScope (getAccount
+// وupdateAccount وdeleteAccount) عشان الانتهاء يبقى فعليًا في كل الطرق.
+async function liveSessionRow(ctx: Ctx, token: string) {
+  if (!token || GUEST_TOKEN_RE.test(token)) return null;
+  const db = ctx.db<typeof schema>();
+  const sess = await db.select().from(schema.sessions).where(eq(schema.sessions.token, token));
+  const row = sess[0];
+  if (!row) return null;
+  if (isSessionExpired(row.createdAt)) {
+    await db.delete(schema.sessions).where(eq(schema.sessions.token, token));
+    return null;
+  }
+  return row;
+}
+async function accountIdForToken(ctx: Ctx, token: string): Promise<number> {
+  return (await resolveAccountScope(ctx, token)).accountId;
+}
+// هل المعرّف حساب مسجّل فعلًا؟ الزائر السالب والفارغ/الميت صفر مش حسابات.
+function isRegisteredAccountId(accountId: number): boolean {
+  return accountId > 0;
+}
+// نطاق كتابة: حساب صاحب جلسة صالحة أو زائر بتوكنه أو فارغ قديم (بيرجع
+// صفر، وكل فعل كتابة بيقرر سلوكه معاه: مزامنة خلفية نجاح بلا أثر، ولوحة
+// صدارة/إشعارات حساب تجاهل)، والرمز الميت بيرمي خطأ جلسة منتهية قبل أي
+// كتابة. الأفعال اللي ردها فيه ok/error بتستخدم resolveAccountScope
+// وترجع الخطأ في شكل ردها.
+async function writeAccountId(ctx: Ctx, token: string): Promise<number> {
+  const scope = await resolveAccountScope(ctx, token);
+  if (scope.deadToken) throw new Error(SESSION_EXPIRED_ERROR);
+  return scope.accountId;
 }
 
 function newSessionToken(): string {
@@ -146,6 +1052,208 @@ function getDb(ctx: Ctx) {
   return ctx.db<typeof schema>();
 }
 type AdminDb = ReturnType<typeof getDb>;
+
+// ---------- حدود المحاولات (rate limiting) ----------
+// مفيش IP في سياق الفعل (Ctx ما فيهوش عنوان العميل)، فالمفاتيح هي المتاح:
+// دخول الحساب بمفتاح بصمة بريده، دخول الإدارة بمفتاح واحد، إنشاء الحسابات
+// لكل بريد + نافذة عامة، وتقارير الأعطال لكل حساب/نطاق زائر + نافذة عامة،
+// ومحاولات كلمة المرور الحالية جوه جلسة قائمة بمفاتيح منفصلة تمامًا:
+// تحديث الحساب (تغيير كلمة المرور/سؤال الأمان معًا) لكل حساب، وحذف الحساب
+// لكل حساب، وتغيير كلمة مرور الإدارة للإدارة — فلا قفل منهم بيقفل الدخول
+// ولا استرجاع سؤال الأمان، ولا العكس.
+// التخزين في جدول rate_limits (ترحيل 0021) لا الذاكرة: الحدود بتفضل بعد
+// إعادة التشغيل ولو الخادم بقى أكتر من نسخة، ونجاح الدخول/الإنشاء بيحذف
+// الصف فيصفّر العداد. القفل تصاعدي: ٥ محاولات فاشلة في نافذة ربع ساعة
+// بتقفل ١٥ دقيقة، والقفل اللي بعده من غير نجاح بينهما ٣٠ دقيقة (السقف).
+// حدوده الصريحة: قفل دخول الحساب بمفتاح البريد معناه إن مهاجمًا يعرف بريد
+// صاحب الحساب يقدر يقفل دخوله مؤقتًا بتعمّد الغلط — مقايضة معروفة ضد
+// تخمين كلمة المرور، والقفل قصير واسترجاع سؤال الأمان مش مقفول بيه.
+// والنوافذ العامة (إنشاء/أعطال) سقوفها سخية لأنها بلا IP: بتمنع الفيضان
+// الآلي وما تعطّلش استخدامًا طبيعيًا، لكنها مش بديل حدّ لكل IP لو توفّر.
+const RATE_MAX_FAILURES = 5;
+const RATE_FAILURE_WINDOW_MS = 15 * 60 * 1000;
+const RATE_LOCK_BASE_MS = 15 * 60 * 1000;
+const RATE_LOCK_MAX_MS = 30 * 60 * 1000;
+const REGISTER_GLOBAL_MAX_PER_HOUR = 30;
+const CRASH_PER_SCOPE_MAX_PER_HOUR = 20;
+const CRASH_GLOBAL_MAX_PER_HOUR = 300;
+const RATE_HOUR_MS = 60 * 60 * 1000;
+// مفاتيح محاولات كلمة المرور الحالية جوه جلسة قائمة: منفصلة عن مفاتيح
+// الدخول (login:/admin-login) وعن بعضها، فتخمينها من جلسة مسروقة بيقف
+// من غير ما يقفل دخول صاحب الحساب ولا استرجاعه بسؤال الأمان. تحديث
+// الحساب مفتاح واحد لتغيير كلمة المرور وسؤال الأمان معًا عشان التناوب
+// بينهما ما يضاعفش المحاولات، والحذف مفتاحه لوحده لكل حساب.
+const accountUpdatePasswordRateKey = (accountId: number) => `acct-current-password:update:${accountId}`;
+const accountDeletePasswordRateKey = (accountId: number) => `acct-current-password:delete:${accountId}`;
+const ADMIN_CHANGE_PASSWORD_RATE_KEY = "admin-current-password:change";
+
+async function rateKeyHash(value: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
+  return Array.from(digest).map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
+}
+function rateWaitLabel(retryAfterMs: number): string {
+  const minutes = Math.max(1, Math.ceil(retryAfterMs / 60000));
+  return minutes === 1 ? "دقيقة واحدة" : minutes === 2 ? "دقيقتين" : `${arDigits(minutes)} دقيقة`;
+}
+// تنظيف انتهازي: صفوف حدّ قديمة (أكتر من أسبوع بلا تحديث) مالهاش لازمة —
+// أطول قفل ٣٠ دقيقة وأطول نافذة ساعة، فحذفها ما بيغيّرش أي حدّ شغّال.
+async function pruneRateLimits(db: AdminDb): Promise<void> {
+  try {
+    await db.delete(schema.rateLimits).where(lt(schema.rateLimits.updatedAt, new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)));
+  } catch { /* التنظيف تحسين بس: فشله ما يبوّظش الفعل نفسه */ }
+}
+// هل المفتاح مقفول دلوقتي؟ ولو القفل خلص بيتصفّر العداد (lock_count باقي
+// عشان القفل الجاي يطول) وبيتسمح بالمحاولة.
+async function rateLockStatus(db: AdminDb, key: string): Promise<{ locked: boolean; retryAfterMs: number }> {
+  const rows = await db.select().from(schema.rateLimits).where(eq(schema.rateLimits.key, key));
+  const row = rows[0];
+  if (!row?.lockedUntil) return { locked: false, retryAfterMs: 0 };
+  const remaining = row.lockedUntil.getTime() - Date.now();
+  if (remaining > 0) return { locked: true, retryAfterMs: remaining };
+  await db.update(schema.rateLimits)
+    .set({ attempts: 0, lockedUntil: null, windowStartedAt: new Date(), updatedAt: new Date() })
+    .where(eq(schema.rateLimits.key, key));
+  return { locked: false, retryAfterMs: 0 };
+}
+// تسجيل محاولة فاشلة في جملة SQL واحدة ذرّية: المحاولات المتزامنة ما
+// تقدرش تعدّي الحد بقراءة نفس العداد، والقفل الشغّال ما بيتمددش ولا
+// بيتحسب عليه فشل جديد. بيرجع هل دي كانت آخر محاولة واتقفل، وفاضل كام.
+async function recordRateFailure(db: AdminDb, key: string): Promise<{ locked: boolean; retryAfterMs: number; remaining: number }> {
+  const now = Date.now();
+  const rows = await db.all<{ attempts: number; locked_until: number | null }>(sql`
+    INSERT INTO rate_limits (key, attempts, window_started_at, locked_until, lock_count, updated_at)
+    VALUES (${key}, 1, ${now}, NULL, 0, ${now})
+    ON CONFLICT(key) DO UPDATE SET
+      attempts = CASE
+        WHEN locked_until IS NOT NULL AND locked_until > ${now} THEN attempts
+        WHEN locked_until IS NOT NULL OR ${now} - window_started_at >= ${RATE_FAILURE_WINDOW_MS} THEN 1
+        WHEN attempts + 1 >= ${RATE_MAX_FAILURES} THEN 0
+        ELSE attempts + 1 END,
+      window_started_at = CASE
+        WHEN locked_until IS NOT NULL AND locked_until > ${now} THEN window_started_at
+        WHEN locked_until IS NOT NULL OR ${now} - window_started_at >= ${RATE_FAILURE_WINDOW_MS}
+          OR attempts + 1 >= ${RATE_MAX_FAILURES} THEN ${now}
+        ELSE window_started_at END,
+      locked_until = CASE
+        WHEN locked_until IS NOT NULL AND locked_until > ${now} THEN locked_until
+        WHEN locked_until IS NULL AND ${now} - window_started_at < ${RATE_FAILURE_WINDOW_MS}
+          AND attempts + 1 >= ${RATE_MAX_FAILURES}
+          THEN ${now} + CASE WHEN lock_count <= 0 THEN ${RATE_LOCK_BASE_MS} ELSE ${RATE_LOCK_MAX_MS} END
+        ELSE NULL END,
+      lock_count = CASE
+        WHEN locked_until IS NULL AND ${now} - window_started_at < ${RATE_FAILURE_WINDOW_MS}
+          AND attempts + 1 >= ${RATE_MAX_FAILURES} THEN lock_count + 1
+        ELSE lock_count END,
+      updated_at = CASE
+        WHEN locked_until IS NOT NULL AND locked_until > ${now} THEN updated_at
+        ELSE ${now} END
+    RETURNING attempts, locked_until
+  `);
+  const row = rows[0];
+  const lockedUntil = row?.locked_until ?? null;
+  if (lockedUntil !== null && lockedUntil > now) {
+    return { locked: true, retryAfterMs: lockedUntil - now, remaining: 0 };
+  }
+  const attempts = row?.attempts ?? 1;
+  return { locked: false, retryAfterMs: 0, remaining: Math.max(0, RATE_MAX_FAILURES - attempts) };
+}
+// النجاح بيصفّر العداد والقفل وتصاعد القفل معًا.
+async function clearRateLimit(db: AdminDb, key: string): Promise<void> {
+  await db.delete(schema.rateLimits).where(eq(schema.rateLimits.key, key));
+}
+// حذف كل صفوف حدود حساب بيتحذف: مفاتيح بريده (دخول/إنشاء ببصمة البريد)
+// ومفاتيح معرّفه (أعطاله وتكرارها، ومحاولات كلمة المرور الحالية تحديثًا
+// وحذفًا) — فلا قفل ولا عدّاد ولا بصمة بريد بتفضل بعد حذف «كل البيانات».
+// الصفوف العامة (register:global وcrash:global وcrash:anon) مش بتاعة
+// الحساب وبتفضل زي ما هي، ومفاتيح الإدارة والزوار ما بتتلمسش.
+async function deleteAccountRateLimits(db: AdminDb, accountId: number, email: string): Promise<void> {
+  const emailHash = await rateKeyHash(email.trim().toLowerCase());
+  await db.delete(schema.rateLimits).where(inArray(schema.rateLimits.key, [
+    `login:${emailHash}`,
+    `register:${emailHash}`,
+    `crash:acct:${accountId}`,
+    accountUpdatePasswordRateKey(accountId),
+    accountDeletePasswordRateKey(accountId),
+  ]));
+  // مفاتيح منع تكرار تقارير أعطال الحساب: crash:acct:<id>:dup:<hash>
+  await db.delete(schema.rateLimits)
+    .where(like(schema.rateLimits.key, `crash:acct:${accountId}:dup:%`));
+}
+// فحص حصة نافذة ثابتة من غير استهلاك: فيه مكان ولا لأ، ولو مفيش فاضل
+// قد إيه على نهاية النافذة. لتقارير الأعطال: الحصص بتتفحص الأول فلا
+// مفتاح تكرار بيستهلك على تقرير هيترفض بالحصة أصلًا.
+async function peekRateQuota(
+  db: AdminDb, key: string, max: number, windowMs: number,
+): Promise<{ allowed: boolean; retryAfterMs: number }> {
+  const now = Date.now();
+  const rows = await db.select().from(schema.rateLimits).where(eq(schema.rateLimits.key, key));
+  const row = rows[0];
+  if (!row || now - row.windowStartedAt.getTime() >= windowMs || row.attempts < max) {
+    return { allowed: true, retryAfterMs: 0 };
+  }
+  return { allowed: false, retryAfterMs: row.windowStartedAt.getTime() + windowMs - now };
+}
+// نافذة حجم ثابتة (إنشاء حسابات/تقارير أعطال): بيستهلك مكانًا لو فيه في
+// جملة SQL واحدة ذرّية (المتزامن ما يعدّيش السقف)، وإلا بيرفض بمدة
+// الانتظار لحد نهاية النافذة. مش قفل فشل: العداد ما بيتصفّرش بنجاح،
+// بيتصفّر بانتهاء النافذة بس. windowStartedAt بيرجع عشان تحرير مكان
+// اتستهلك في نفس النافذة لو عملية مركّبة اترفضت بعد الاستهلاك.
+async function consumeRateQuota(
+  db: AdminDb, key: string, max: number, windowMs: number,
+): Promise<{ allowed: boolean; retryAfterMs: number; windowStartedAt: number }> {
+  const now = Date.now();
+  const rows = await db.all<{ window_started_at: number }>(sql`
+    INSERT INTO rate_limits (key, attempts, window_started_at, locked_until, lock_count, updated_at)
+    VALUES (${key}, 1, ${now}, NULL, 0, ${now})
+    ON CONFLICT(key) DO UPDATE SET
+      attempts = CASE WHEN ${now} - window_started_at >= ${windowMs} THEN 1 ELSE attempts + 1 END,
+      window_started_at = CASE WHEN ${now} - window_started_at >= ${windowMs} THEN ${now} ELSE window_started_at END,
+      locked_until = NULL,
+      lock_count = 0,
+      updated_at = ${now}
+    WHERE ${now} - window_started_at >= ${windowMs} OR attempts < ${max}
+    RETURNING window_started_at
+  `);
+  const row = rows[0];
+  if (row) return { allowed: true, retryAfterMs: 0, windowStartedAt: row.window_started_at };
+  const peek = await peekRateQuota(db, key, max, windowMs);
+  return { allowed: false, retryAfterMs: peek.retryAfterMs || windowMs, windowStartedAt: 0 };
+}
+// تحرير مكان حصة اتستهلك في نافذة بعينها (عملية مركّبة اترفضت بعد ما
+// استهلكت جزءًا منها): بينقّص العداد لو النافذة لسه هي هي، وبيحذف
+// الصف لو وصل صفر — فلا استهلاك بيضيع على عملية ما اتقبلتش، ولا
+// استهلاك عملية تانية في نافذة جديدة بيتلغي بالغلط.
+async function releaseRateQuota(db: AdminDb, key: string, windowStartedAt: number): Promise<void> {
+  if (!windowStartedAt) return;
+  await db.run(sql`
+    UPDATE rate_limits
+    SET attempts = attempts - 1, updated_at = ${Date.now()}
+    WHERE key = ${key} AND window_started_at = ${windowStartedAt} AND attempts > 0
+  `);
+  await db.delete(schema.rateLimits).where(and(
+    eq(schema.rateLimits.key, key),
+    eq(schema.rateLimits.windowStartedAt, new Date(windowStartedAt)),
+    eq(schema.rateLimits.attempts, 0),
+  ));
+}
+function rateFailureSuffix(r: { locked: boolean; retryAfterMs: number; remaining: number }): string {
+  if (r.locked) return ` — ودي كانت آخر محاولة، الدخول وقف مؤقتًا، جرّب تاني بعد ${rateWaitLabel(r.retryAfterMs)}`;
+  const label = r.remaining === 1 ? "محاولة واحدة" : r.remaining === 2 ? "محاولتين" : `${arDigits(r.remaining)} محاولات`;
+  return ` — فاضل ${label} قبل ما الدخول يقف مؤقتًا`;
+}
+// رسائل محاولات كلمة المرور الحالية جوه جلسة قائمة: نفس إيقاع الدخول
+// (فاضل كام محاولة، والقفل بزمن انتظاره) بس باسم العملية الواقفة نفسها.
+function currentPasswordFailureSuffix(
+  r: { locked: boolean; retryAfterMs: number; remaining: number },
+  operation: string,
+): string {
+  if (r.locked) return ` — ودي كانت آخر محاولة، ${operation} وقف مؤقتًا، جرّب تاني بعد ${rateWaitLabel(r.retryAfterMs)}`;
+  const label = r.remaining === 1 ? "محاولة واحدة" : r.remaining === 2 ? "محاولتين" : `${arDigits(r.remaining)} محاولات`;
+  return ` — فاضل ${label} قبل ما ${operation} يقف مؤقتًا`;
+}
+function currentPasswordLockError(operation: string, retryAfterMs: number): string {
+  return `محاولات كلمة المرور الحالية الغلط كتير — ${operation} واقف مؤقتًا، جرّب تاني بعد ${rateWaitLabel(retryAfterMs)}`;
+}
 
 async function readAdminJsonRaw(db: AdminDb): Promise<string> {
   const rows = await db
@@ -329,6 +1437,52 @@ function concatBytes(...parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
+// حماية SSRF لعناوين Web Push: الـendpoint بييجي من العميل والخادم
+// بيبعت له POST، فلا يُقبل ولا يُرسَل إلا لمضيفات خدمات الدفع المعروفة
+// دي بس — FCM (كروم/أندرويد)، Mozilla (فايرفوكس)، Apple (سفاري)، وWNS
+// بتاع مايكروسوفت (إيدج/ويندوز) بنطاقاته الفرعية *.notify.windows.com.
+// HTTPS فقط، بلا بيانات مستخدم في الرابط، ومنفذ افتراضي/٤٤٣ فقط، وبلا
+// جزء fragment، وlocalhost وعناوين IP (خاصة أو محجوزة أو أي IP حرفي)
+// والنطاقات الداخلية مرفوضة صراحة حتى قبل مطابقة القائمة. التحقق ده
+// بيتنفذ عند تسجيل الاشتراك، ودفاعيًا تاني قبل أي fetch في sendWebPush
+// فصف قديم مزروع بعنوان داخلي/غير معروف ما بيُضربش أبدًا وبيتحذف.
+const PUSH_EXACT_HOSTS = new Set([
+  "fcm.googleapis.com",
+  "updates.push.services.mozilla.com",
+  "web.push.apple.com",
+]);
+const PUSH_SUBSCRIPTIONS_PER_SCOPE_MAX = 20;
+function isAllowedPushEndpoint(endpoint: string): boolean {
+  if (!endpoint || endpoint.length > 2000 || endpoint !== endpoint.trim()) return false;
+  if (/[\s\\\u0000-\u001f\u007f]/.test(endpoint)) return false;
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== "https:") return false;
+  if (url.username !== "" || url.password !== "") return false;
+  // محرّك URL بيشيل المنفذ الافتراضي ٤٤٣، فأي منفذ باقي غيره مرفوض
+  if (url.port !== "" && url.port !== "443") return false;
+  if (url.hash !== "") return false;
+  const host = url.hostname.toLowerCase();
+  if (!host || host.endsWith(".")) return false;
+  // localhost والنطاقات الداخلية/المحجوزة وأي IP حرفي (v4 أو v6، خاص
+  // أو محجوز أو عام): خدمات الدفع المعروفة أسماء مضيفات لا عناوين IP
+  if (
+    host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")
+    || host.endsWith(".internal") || host.endsWith(".invalid") || host.endsWith(".test")
+    || host.endsWith(".example") || host.endsWith(".onion") || host.endsWith(".home.arpa")
+    || host.includes(":") || /^\d{1,3}(\.\d{1,3}){3}$/.test(host)
+  ) return false;
+  // كل وسم في المضيف سليم الشكل (حروف/أرقام/شرطة، لا يبدأ ولا ينتهي بشرطة)
+  if (!host.split(".").every((label) => /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(label))) return false;
+  if (PUSH_EXACT_HOSTS.has(host)) return true;
+  // WNS: نطاق فرعي واحد على الأقل تحت notify.windows.com، لا المضيف نفسه
+  return host.endsWith(".notify.windows.com");
+}
+
 // توقيع VAPID: JWT بـ ES256 جمهوره أصل خادم الدفع بتاع الاشتراك نفسه.
 async function vapidJwt(endpoint: string, publicKey: string, privateKey: string): Promise<string> {
   const pub = b64urlToBytes(publicKey);
@@ -379,13 +1533,18 @@ async function encryptPushPayload(payload: string, p256dh: string, auth: string)
 }
 
 // إرسال إشعار واحد لاشتراك واحد. النتيجة: sent نجح (2xx)، gone الاشتراك
-// ميت (404/410 من خدمة الدفع — يتحذف)، failed فشل مؤقت أو دائم تاني.
+// ميت (404/410 من خدمة الدفع — يتحذف) أو عنوانه مش من مضيفات الدفع
+// المعروفة (صف قديم/مزروع: بيتحذف من غير ما يتبعت له أي طلب)، failed
+// فشل مؤقت أو دائم تاني.
 async function sendWebPush(
   sub: { endpoint: string; p256dh: string; auth: string },
   payload: string,
   keys: { publicKey: string; privateKey: string },
   urgency: "normal" | "high" = "normal",
 ): Promise<"sent" | "gone" | "failed"> {
+  // دفاع أخير قبل الشبكة: نفس قائمة المضيفات بتاعة التسجيل، فلا صف
+  // قديم بعنوان داخلي/غير معروف بيتحول لطلب POST من الخادم (SSRF)
+  if (!isAllowedPushEndpoint(sub.endpoint)) return "gone";
   try {
     const jwt = await vapidJwt(sub.endpoint, keys.publicKey, keys.privateKey);
     const body = await encryptPushPayload(payload, sub.p256dh, sub.auth);
@@ -399,6 +1558,9 @@ async function sendWebPush(
         Urgency: urgency,
       },
       body,
+      // لا تتبّع تحويلات: خدمة دفع شرعية ما بتحوّلش POST الإشعار، وتتبّع
+      // تحويلة كان ممكن يودّي الطلب لمضيف برّه القائمة المسموحة
+      redirect: "manual",
       signal: AbortSignal.timeout(20000),
     });
     if (res.status === 404 || res.status === 410) return "gone";
@@ -746,11 +1908,29 @@ async function accountOut(ctx: { blobs: { getUrl(key: string): Promise<string> }
   };
 }
 
+// حذف بايتات صور من مخزن الكائنات (الصورة الشخصية وصور البصمات) عند حذف
+// الحساب أو البصمة أو رفضها أو إزالة الصورة الشخصية: المفاتيح بتتجمع قبل حذف
+// الصفوف، وغياب صورة أو فشل حذف مفتاح واحد ما بيكسّرش حذف الصفوف نفسه.
+// واجهة المنصة فيها blobs.delete (نوع BlobClient في @hatch/space-sdk)؛
+// والفحص على وجودها وقت التشغيل بيحمي من مضيف/بديل محلي لسه ما نفّذهاش —
+// في الحالة دي حذف الصفوف بيكمل والبايتات بتفضل لحد ما المضيف يضيف الحذف.
+async function deletePhotoBlobs(ctx: Ctx, keys: Iterable<string | null | undefined>): Promise<void> {
+  const unique = [...new Set([...keys].filter((k): k is string => !!k))];
+  if (unique.length === 0) return;
+  const del = ctx.blobs.delete;
+  if (typeof del !== "function") return;
+  for (const key of unique) {
+    try {
+      await del.call(ctx.blobs, key);
+    } catch { /* صورة غائبة أصلًا أو حذفها فشل: حذف الصفوف ما يقفش عليها */ }
+  }
+}
+
 // ---------- الأمان الاجتماعي: مساعدات الحظر والإيقاف والإشعارات ----------
 type SocialDb = ReturnType<typeof getDb>;
 
 async function accountRowById(db: SocialDb, id: number): Promise<AccountRow | null> {
-  if (!id || id === schema.GUEST_ACCOUNT_ID) return null;
+  if (!isRegisteredAccountId(id)) return null;
   const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.id, id));
   return rows[0] ?? null;
 }
@@ -760,7 +1940,7 @@ async function accountRowById(db: SocialDb, id: number): Promise<AccountRow | nu
 async function suspendedErrorForToken(ctx: Ctx, token: string): Promise<string | null> {
   const db = ctx.db<typeof schema>();
   const accountId = await accountIdForToken(ctx, token);
-  if (accountId === schema.GUEST_ACCOUNT_ID) return null;
+  if (!isRegisteredAccountId(accountId)) return null;
   const row = await accountRowById(db, accountId);
   if (row && isAccountSuspended(row)) return suspensionMessage(row);
   return null;
@@ -768,14 +1948,14 @@ async function suspendedErrorForToken(ctx: Ctx, token: string): Promise<string |
 
 // معرّفات الحسابات اللي صاحب الجلسة حاظرهم (مجموعة فاضية للضيف)
 async function blockedIdsFor(db: SocialDb, accountId: number): Promise<Set<number>> {
-  if (!accountId || accountId === schema.GUEST_ACCOUNT_ID) return new Set();
+  if (!isRegisteredAccountId(accountId)) return new Set();
   const rows = await db.select().from(schema.blocks).where(eq(schema.blocks.blockerAccountId, accountId));
   return new Set(rows.map((r) => r.blockedAccountId));
 }
 
 // هل فيه حظر في أي اتجاه بين حسابين؟ (بيمنع التفاعل بينهم في الاتجاهين)
 async function hasBlockBetween(db: SocialDb, a: number, b: number): Promise<boolean> {
-  if (!a || !b || a === b) return false;
+  if (!isRegisteredAccountId(a) || !isRegisteredAccountId(b) || a === b) return false;
   const rows = await db.select().from(schema.blocks);
   return rows.some(
     (r) => (r.blockerAccountId === a && r.blockedAccountId === b) || (r.blockerAccountId === b && r.blockedAccountId === a),
@@ -788,11 +1968,137 @@ async function suspendedAccountIds(db: SocialDb): Promise<Set<number>> {
   return new Set(accs.filter((a) => isAccountSuspended(a)).map((a) => a.id));
 }
 
+// هل مؤلف محتوى بعينه موقوف حاليًا؟ بذور الإدارة (accountId = 0، بلا حساب)
+// مش موقوفة أبدًا، والحساب المحذوف مش موقوف — زي منطق القوائم العامة بالظبط
+// (الموقوفون بس اللي محتواهم بيختفي).
+async function isAuthorSuspended(db: SocialDb, authorAccountId: number): Promise<boolean> {
+  if (!isRegisteredAccountId(authorAccountId)) return false;
+  const author = await accountRowById(db, authorAccountId);
+  return !!author && isAccountSuspended(author);
+}
+
+// تصفح قوائم مراجعة الإدارة: دفعة ثابتة 200 بترتيب ثابت (المعلّق أولًا ثم
+// الأحدث، وكاسر التعادل المعرّف تنازليًا) عشان الدفعات ما تكررش ولا تسقط
+// عناصر بينها ما دامت البيانات ما اتغيرتش بين الطلبات. الحقول دي بتتزاد فوق
+// شكل الرد الحالي، والعميل القديم بلا offset بياخد الدفعة الأولى زي قبل.
+const REVIEW_PAGE_SIZE = 200;
+const reviewPageFields = {
+  total: z.number(),
+  pendingTotal: z.number(),
+  hasMore: z.boolean(),
+  nextOffset: z.number(),
+  offset: z.number(),
+  pageSize: z.number(),
+};
+function reviewPage<T extends { id: number }>(
+  sorted: T[],
+  offset: number,
+  isPending: (item: T) => boolean,
+): { page: T[]; total: number; pendingTotal: number; hasMore: boolean; nextOffset: number; offset: number; pageSize: number } {
+  const page = sorted.slice(offset, offset + REVIEW_PAGE_SIZE);
+  const nextOffset = offset + page.length;
+  return {
+    page,
+    total: sorted.length,
+    pendingTotal: sorted.filter(isPending).length,
+    hasMore: nextOffset < sorted.length,
+    nextOffset,
+    offset,
+    pageSize: REVIEW_PAGE_SIZE,
+  };
+}
+
+
+// ---------- تحقق لوحتي الصدارة خادميًا ----------
+// weekKey عند العميل تاريخ سبت بداية الأسبوع المحلي بصيغة YYYY-M-D بلا
+// أصفار بادئة (weekStartKey في App.tsx). الخادم بيحسب سبت أسبوعه الحالي
+// بـUTC وبيقبل السبت ده واللي قبله واللي بعده بس: اللي قبله لعميل غرب UTC
+// لسه في أسبوعه بعد ما الخادم دخل أسبوعًا جديدًا، واللي بعده لعميل شرق
+// UTC (مصر UTC+2) دخل السبت قبل الخادم بساعات. أي مفتاح تاني (أسبوع
+// قديم/مستقبلي بعيد/مش سبت/صيغة فاسدة) بيترفض فما تتكتبش نقاط في أسبوع
+// مش الحالي. القراءة (getLeaderboard) ما بتتقيّدش: صفوف أسبوع قديم ما
+// بتتكتبش أصلًا بعد التعديل ده، وقراءتها مش خطر.
+function saturdayWeekKeyUtc(offsetWeeks: number, now: Date = new Date()): string {
+  const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 1) % 7) + offsetWeeks * 7); // getUTCDay: السبت = 6
+  return `${d.getUTCFullYear()}-${d.getUTCMonth() + 1}-${d.getUTCDate()}`;
+}
+function isAcceptableWeekKey(weekKey: string): boolean {
+  const canon = canonSanitizeDateKey(weekKey);
+  if (!canon || canon !== weekKey.trim()) return false;
+  return canon === saturdayWeekKeyUtc(-1) || canon === saturdayWeekKeyUtc(0) || canon === saturdayWeekKeyUtc(1);
+}
+// سقف النقاط المتحقق منه من تقدم الحساب المتزامن خادميًا (progress.comp /
+// progress.quiz): لو التقدم المحفوظ لنفس الأسبوع، النقاط ما تعدّيش نقاطه
+// + هامش سخي لنقاط اتكسبت ولسه حفظ تقدمها ما وصلش (ترتيب مزامنة العميل
+// الطبيعي مش مضمون: حفظ التقدم في طابور ومزامنة اللوحة طلب مستقل، فربط
+// صارم بنقاط التقدم المحفوظ كان هيجمّد اللوحة تحت نقاط شرعية). الهامش
+// ١٠٠٠٠: أكتر بكتير من كسب جلسة واحدة شرعية (جولة مسابقات كاملة ٢٠٠
+// نقطة)، والتكرار ما بيرفعش السقف لأنه مربوط بالتقدم المحفوظ لا بصف
+// اللوحة. لو مفيش تقدم محفوظ أو تقدمه لأسبوع تاني (أول مزامنة/أسبوع
+// جديد) مفيش أساس تحقق فبيعدي المطلوب بسقفه العام مليون.
+// حدّ التحقق الصريح: التقدم نفسه من العميل (saveProgress بيقبل comp/quiz
+// منقّاة بسقوف بس)، فاللي يزوّر تقدمه يقدر يزوّر نقاطه — القيد ده بيمنع
+// تضخيم اللوحة لوحدها من غير تزوير تقدم متسق معاها، ومش حماية كاملة ضد
+// عميل معدّل؛ الحماية الكاملة محتاجة حساب النقاط خادميًا من أحداث موقعة،
+// وده خارج نطاق التعديل ده.
+const LEADERBOARD_UNVERIFIED_DELTA = 10000;
+async function verifiedLeaderboardPoints(
+  db: SocialDb, accountId: number, kind: "comp" | "quiz", weekKey: string, requested: number,
+): Promise<number> {
+  const rows = await db.select().from(schema.userData)
+    .where(and(eq(schema.userData.key, "progress"), eq(schema.userData.accountId, accountId)));
+  const raw = rows[0]?.value;
+  if (!raw) return requested;
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return requested; }
+  if (!isPlainRecord(parsed)) return requested;
+  const clean = sanitizeProgressValue(parsed) as Record<string, unknown>;
+  const section = clean[kind];
+  if (!isPlainRecord(section) || section.weekKey !== weekKey) return requested;
+  const stored = typeof section.weekPoints === "number" ? section.weekPoints : 0;
+  return Math.min(requested, stored + LEADERBOARD_UNVERIFIED_DELTA);
+}
+
+// ---------- تصفح القوائم العامة (أحدث ١٠٠ ما بقتش سقفًا صامتًا) ----------
+// دفعة ثابتة ١٠٠ بترتيب ثابت: الأحدث created_at أولًا وكاسر التعادل
+// المعرّف تنازليًا، فالدفعات بـoffset ما بتكررش ولا بتسقط عناصر طول ما
+// البيانات ثابتة بين الطلبات. الحقول إضافية فوق شكل الرد الحالي والعميل
+// القديم بلا offset بياخد الدفعة الأولى زي قبل بالظبط؛ عقد العميل الجديد:
+// يمرر offset (وmineOffset لقائمة «بصمتي/أسئلتي» في نفس الفعل)، ويعتمد
+// total للعداد الكلي وnextOffset (وmineNextOffset) لجلب الدفعة التالية
+// طول ما hasMore (وmineHasMore) true. و«بصمتي» وحدها فيها كمان
+// minePendingTotal: كل بصمات المستخدم pending لعدّاد «قيد المراجعة»
+// في مجلدها (الدفعة الأولى مقصوصة فعدّها بينقص).
+const PUBLIC_PAGE_SIZE = 100;
+const publicPageFields = {
+  total: z.number(),
+  hasMore: z.boolean(),
+  nextOffset: z.number(),
+  pageSize: z.number(),
+  offset: z.number(),
+};
+const minePageFields = {
+  mineTotal: z.number(),
+  mineHasMore: z.boolean(),
+  mineNextOffset: z.number(),
+  mineOffset: z.number(),
+  minePageSize: z.number(),
+};
+function newestFirst<T extends { id: number; createdAt: Date }>(rows: T[]): T[] {
+  return [...rows].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || b.id - a.id);
+}
+function publicPage<T>(sorted: T[], offset: number): { page: T[]; total: number; hasMore: boolean; nextOffset: number; pageSize: number; offset: number } {
+  const page = sorted.slice(offset, offset + PUBLIC_PAGE_SIZE);
+  const nextOffset = offset + page.length;
+  return { page, total: sorted.length, hasMore: nextOffset < sorted.length, nextOffset, pageSize: PUBLIC_PAGE_SIZE, offset };
+}
+
 async function createAppNotification(
   db: SocialDb,
   p: { accountId: number; kind: string; title: string; body: string; refType?: string; refId?: number },
 ): Promise<void> {
-  if (!p.accountId || p.accountId === schema.GUEST_ACCOUNT_ID) return;
+  if (!isRegisteredAccountId(p.accountId)) return;
   await db.insert(schema.appNotifications).values({
     accountId: p.accountId,
     kind: p.kind,
@@ -862,7 +2168,7 @@ export const Actions = {
   }),
 
   getUserData: defineAction({
-    description: "Returns the favorites, preferences, and reading progress of the account owning the session token (or the guest scope when there is no valid token), plus the shared admin content.",
+    description: "Returns the favorites, preferences, and reading progress of the scope owning the token — a signed-in account, or the per-device guest scope of a guest-<uuid> token — plus the shared admin content. An empty token (old client) or a dead session token gets empty defaults, never the legacy shared guest scope. Mushaf bookmarks are device-only: they are not part of the synced progress and are never returned by the server.",
     request: z.object({ token: z.string().max(200).default("") }),
     response: z.object({
       favorites: z.array(favoriteSchema),
@@ -873,22 +2179,24 @@ export const Actions = {
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const accountId = await accountIdForToken(ctx, args.token);
-      const favs = await db
-        .select()
-        .from(schema.favorites)
-        .where(eq(schema.favorites.accountId, accountId))
-        .orderBy(asc(schema.favorites.id));
-      const rows = await db.select().from(schema.userData);
-      const scoped = new Map(
-        rows.filter((r) => r.accountId === accountId).map((r) => [r.key, r.value]),
-      );
-      const shared = new Map(
-        rows.filter((r) => r.accountId === schema.GUEST_ACCOUNT_ID).map((r) => [r.key, r.value]),
-      );
+      const scope = await resolveAccountScope(ctx, args.token);
+      // فارغ/ميت: افتراضيات فارغة — النطاق المشترك القديم 0 مقفول ومش
+      // بيتقرا لأي حد، وبياناته القديمة مهجورة غير قابلة للنسبة لزائر.
+      const readable = scope.kind === "account" || scope.kind === "guest";
+      const favs = readable
+        ? await db
+          .select()
+          .from(schema.favorites)
+          .where(eq(schema.favorites.accountId, scope.accountId))
+          .orderBy(asc(schema.favorites.id))
+        : [];
+      const scopedRows = readable
+        ? await db.select().from(schema.userData).where(eq(schema.userData.accountId, scope.accountId))
+        : [];
+      const scoped = new Map(scopedRows.map((r) => [r.key, r.value]));
       // بصمة كلمة مرور الإدارة ما بتتبعتش لأي عميل أبدًا: بتتشال من المحتوى هنا،
       // والعميل يعرف بس هل الإدارة ليها كلمة مرور ولا لسه (عشان يعرض الإعداد أو الفتح)
-      const adminStripped = stripAdminPasswordHash(shared.get("admin") ?? "{}");
+      const adminStripped = stripAdminPasswordHash(await readAdminJsonRaw(db));
       return {
         favorites: favs.map((f) => ({
           id: f.id,
@@ -899,8 +2207,8 @@ export const Actions = {
           meta: f.meta,
           createdAt: f.createdAt.toISOString(),
         })),
-        prefsJson: scoped.get("prefs") ?? "{}",
-        progressJson: scoped.get("progress") ?? "{}",
+        prefsJson: sanitizePrefsJson(scoped.get("prefs") ?? "{}"),
+        progressJson: sanitizeProgressJson(scoped.get("progress") ?? "{}"),
         adminJson: adminStripped.json,
         adminHasPassword: (await adminCredentialRow(db)) !== null || adminStripped.legacyHash !== "",
       };
@@ -908,19 +2216,23 @@ export const Actions = {
   }),
 
   toggleFavorite: defineAction({
-    description: "Adds a favorite item or removes it if it is already favorited, within the scope of the account owning the session token (or the guest scope).",
+    description: "Adds a favorite item or removes it if it is already favorited, within the scope owning the token — a signed-in account or the per-device guest scope of a guest-<uuid> token. An empty token (old client) succeeds with no server effect and never touches the legacy shared scope; a dead session token is rejected as an expired session.",
     request: z.object({
       token: z.string().max(200).default(""),
       itemKey: z.string().min(1).max(200),
       itemType: z.string().min(1).max(40),
-      title: z.string().min(1).max(300),
-      body: z.string().min(1).max(20000),
-      meta: z.string().max(500).default(""),
+      // حدود العنوان/الجسم/المصدر من حساب أقصى مفضلة شرعية مركّبة
+      // عند تعريف الثوابت فوق (FAVORITE_*_MAX)
+      title: z.string().min(1).max(FAVORITE_TITLE_MAX),
+      body: z.string().min(1).max(FAVORITE_BODY_MAX),
+      meta: z.string().max(FAVORITE_META_MAX).default(""),
     }),
     response: z.object({ ok: z.literal(true), favorited: z.boolean() }),
     async handler(ctx, args): Promise<{ ok: true; favorited: boolean }> {
       const db = ctx.db<typeof schema>();
-      const accountId = await accountIdForToken(ctx, args.token);
+      const accountId = await writeAccountId(ctx, args.token);
+      // فارغ قديم: نجاح بلا أثر (favorited:false = الخادم ما خزّنش حاجة)
+      if (accountId === schema.GUEST_ACCOUNT_ID) return { ok: true, favorited: false };
       const scope = and(
         eq(schema.favorites.accountId, accountId),
         eq(schema.favorites.itemKey, args.itemKey),
@@ -981,18 +2293,20 @@ export const Actions = {
   }),
 
   savePrefs: defineAction({
-    description: "Saves the app preferences (dark mode, font size, notifications) for the account owning the session token (or the guest scope).",
-    request: z.object({ token: z.string().max(200).default(""), prefsJson: z.string().max(4000) }),
+    description: "Saves the app preferences (dark mode, font size, notifications) for the scope owning the token — a signed-in account or the per-device guest scope of a guest-<uuid> token. An empty token (old client) succeeds with no server effect; a dead session token is rejected as an expired session.",
+    request: z.object({ token: z.string().max(200).default(""), prefsJson: z.string().max(PREFS_JSON_MAX) }),
     response: okResponse,
     async handler(ctx, args): Promise<{ ok: true }> {
       const db = ctx.db<typeof schema>();
-      const accountId = await accountIdForToken(ctx, args.token);
+      const accountId = await writeAccountId(ctx, args.token);
+      if (accountId === schema.GUEST_ACCOUNT_ID) return { ok: true }; // فارغ قديم: نجاح بلا أثر
+      const prefsJson = sanitizePrefsJson(args.prefsJson);
       await db
         .insert(schema.userData)
-        .values({ key: "prefs", accountId, value: args.prefsJson, updatedAt: new Date() })
+        .values({ key: "prefs", accountId, value: prefsJson, updatedAt: new Date() })
         .onConflictDoUpdate({
           target: [schema.userData.key, schema.userData.accountId],
-          set: { value: args.prefsJson, updatedAt: new Date() },
+          set: { value: prefsJson, updatedAt: new Date() },
         });
       ctx.invalidateQueries();
       return { ok: true };
@@ -1006,7 +2320,7 @@ export const Actions = {
     async handler(ctx, args): Promise<{ ok: true }> {
       await requireAdmin(ctx, args.adminToken);
       const db = ctx.db<typeof schema>();
-      // محتوى الإدارة عام لصاحب التطبيق: يُحفظ دائمًا في النطاق المشترك (الضيف = 0)،
+      // محتوى الإدارة عام لصاحب التطبيق: يُحفظ دائمًا في النطاق العام المشترك (0)،
       // وأي بصمة كلمة مرور قديمة جوه المحتوى الوارد بتتشال قبل الحفظ
       const previousBroadcast = parseAdminBroadcast(await readAdminJsonRaw(db));
       const { json } = stripAdminPasswordHash(args.adminJson);
@@ -1046,16 +2360,25 @@ export const Actions = {
   }),
 
   adminLogin: defineAction({
-    description: "Verifies the admin password on the server and returns a 12-hour admin session token. Migrates a legacy client-side password hash (from older admin content) to a server-side PBKDF2 credential on first successful login and removes the legacy hash from the stored admin content.",
+    description: "Verifies the admin password on the server and returns a 12-hour admin session token. Migrates a legacy client-side password hash (from older admin content) to a server-side PBKDF2 credential on first successful login and removes the legacy hash from the stored admin content. Failed attempts are rate-limited server-side: 5 failures within 15 minutes lock admin login for 15 minutes (30 on a repeat lock without a success between), with an Arabic message stating the wait; a success clears the counter.",
     request: z.object({ password: z.string().min(1).max(200) }),
     response: z.object({ ok: z.boolean(), error: z.string(), token: z.string() }),
     async handler(ctx, args): Promise<{ ok: boolean; error: string; token: string }> {
-      const fail = { ok: false, error: "كلمة المرور غير صحيحة", token: "" };
       const db = ctx.db<typeof schema>();
+      await pruneRateLimits(db);
+      const lock = await rateLockStatus(db, "admin-login");
+      if (lock.locked) {
+        return { ok: false, error: `محاولات دخول غلط كتير — دخول الإدارة واقف مؤقتًا، جرّب تاني بعد ${rateWaitLabel(lock.retryAfterMs)}`, token: "" };
+      }
+      const fail = async () => {
+        const r = await recordRateFailure(db, "admin-login");
+        return { ok: false, error: `كلمة المرور غير صحيحة${rateFailureSuffix(r)}`, token: "" };
+      };
       const cred = await adminCredentialRow(db);
       if (cred) {
         const valid = await verifyAccountPassword(args.password, cred.passwordHash);
-        if (!valid) return fail;
+        if (!valid) return fail();
+        await clearRateLimit(db, "admin-login");
         const token = await issueAdminToken(db);
         return { ok: true, error: "", token };
       }
@@ -1064,13 +2387,14 @@ export const Actions = {
       const { json, legacyHash } = stripAdminPasswordHash(raw);
       if (!legacyHash) return { ok: false, error: "لسه مفيش كلمة مرور للإدارة، اعمل واحدة الأول", token: "" };
       const candidate = await legacyAdminHash(args.password);
-      if (candidate !== legacyHash) return fail;
+      if (candidate !== legacyHash) return fail();
       const passwordHash = await hashAccountPassword(args.password);
       await db
         .insert(schema.adminCredentials)
         .values({ id: 1, passwordHash, updatedAt: new Date() })
         .onConflictDoUpdate({ target: schema.adminCredentials.id, set: { passwordHash, updatedAt: new Date() } });
       await writeAdminJsonRaw(db, json); // المحتوى من غير البصمة القديمة
+      await clearRateLimit(db, "admin-login");
       const token = await issueAdminToken(db);
       ctx.invalidateQueries();
       return { ok: true, error: "", token };
@@ -1078,7 +2402,7 @@ export const Actions = {
   }),
 
   adminChangePassword: defineAction({
-    description: "Changes the admin password from inside the admin section: requires a valid admin session and the current password, then stores the new password as a server-side PBKDF2 hash.",
+    description: "Changes the admin password from inside the admin section: requires a valid admin session and the current password, then stores the new password as a server-side PBKDF2 hash, keeps the current admin session signed in, and ends every other admin session. Wrong current-password attempts are rate-limited server-side under a key separate from admin login: 5 failures within 15 minutes lock this change for 15 minutes (30 on a repeat lock without a success between), checked before the password verification, with an Arabic message stating the wait; a success clears the counter.",
     request: z.object({
       adminToken: z.string().max(200).default(""),
       currentPassword: z.string().min(1).max(200),
@@ -1088,15 +2412,27 @@ export const Actions = {
     async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
       await requireAdmin(ctx, args.adminToken);
       const db = ctx.db<typeof schema>();
+      await pruneRateLimits(db);
+      // القفل بيتفحص قبل التحقق الثقيل (PBKDF2) وبمفتاح منفصل عن دخول
+      // الإدارة: تخمين كلمة المرور الحالية من جلسة مسروقة بيقف هنا من
+      // غير ما يقفل دخول الإدارة نفسه على صاحبه
+      const lock = await rateLockStatus(db, ADMIN_CHANGE_PASSWORD_RATE_KEY);
+      if (lock.locked) {
+        return { ok: false, error: currentPasswordLockError("تغيير كلمة مرور الإدارة", lock.retryAfterMs) };
+      }
+      const failCurrent = async (): Promise<{ ok: boolean; error: string }> => {
+        const r = await recordRateFailure(db, ADMIN_CHANGE_PASSWORD_RATE_KEY);
+        return { ok: false, error: `كلمة المرور الحالية غير صحيحة${currentPasswordFailureSuffix(r, "تغيير كلمة مرور الإدارة")}` };
+      };
       const cred = await adminCredentialRow(db);
       if (cred) {
         const valid = await verifyAccountPassword(args.currentPassword, cred.passwordHash);
-        if (!valid) return { ok: false, error: "كلمة المرور الحالية غير صحيحة" };
+        if (!valid) return failCurrent();
       } else {
         // لسه ما اترحّلتش: التحقق من البصمة القديمة
         const { legacyHash } = stripAdminPasswordHash(await readAdminJsonRaw(db));
         if (!legacyHash || (await legacyAdminHash(args.currentPassword)) !== legacyHash) {
-          return { ok: false, error: "كلمة المرور الحالية غير صحيحة" };
+          return failCurrent();
         }
       }
       const passwordHash = await hashAccountPassword(args.newPassword);
@@ -1108,6 +2444,12 @@ export const Actions = {
       const raw = await readAdminJsonRaw(db);
       const { json, legacyHash } = stripAdminPasswordHash(raw);
       if (legacyHash) await writeAdminJsonRaw(db, json);
+      // تغيير كلمة المرور بينهي كل جلسات الإدارة الأخرى وبيبقي جلسة
+      // الطلب الحالية (requireAdmin أثبتت إنها حية وده توكنها) — جلسة
+      // إدارة مسروقة ما تفضلش عايشة بعد التغيير، زي حساب المستخدم
+      await db.delete(schema.adminSessions)
+        .where(ne(schema.adminSessions.token, args.adminToken));
+      await clearRateLimit(db, ADMIN_CHANGE_PASSWORD_RATE_KEY);
       ctx.invalidateQueries();
       return { ok: true, error: "" };
     },
@@ -1127,8 +2469,8 @@ export const Actions = {
   }),
 
   getAdminOverview: defineAction({
-    description: "Admin-only overview: app statistics (accounts, favorites, pending footprints and Manar questions, leaderboard accounts) and the accounts list with each account's favorites count, for the «الحسابات والإحصائيات» admin folder. Requires a valid admin session.",
-    request: z.object({ adminToken: z.string().max(200).default("") }),
+    description: "Admin-only overview: app statistics (registered accounts only — guest scopes are never counted as accounts — favorites of registered accounts, pending footprints and Manar questions, «فليتنافس المتنافسون» competition leaderboard accounts) and one page of the accounts list (fixed page size 200, ordered by account id) with each account's favorites count, for the «الحسابات والإحصائيات» admin folder. Pass offset for the next page; the response carries the true accountsTotal and accountsHasMore/accountsNextOffset alongside the original fields, so older clients keep working. Requires a valid admin session.",
+    request: z.object({ adminToken: z.string().max(200).default(""), offset: z.number().int().min(0).max(1000000).default(0) }),
     response: z.object({
       accountsCount: z.number(),
       favoritesCount: z.number(),
@@ -1138,6 +2480,13 @@ export const Actions = {
       leaderboardAccounts: z.number(),
       reportsPending: z.number(),
       suspendedCount: z.number(),
+      // ترقيم قائمة الحسابات (حقول إضافية بس، الرد القديم زي ما هو):
+      // الإجمالي الحقيقي وموضع الدفعة وحجمها وهل فيه دفعة تالية وبدايتها
+      accountsTotal: z.number(),
+      accountsOffset: z.number(),
+      accountsPageSize: z.number(),
+      accountsHasMore: z.boolean(),
+      accountsNextOffset: z.number(),
       accounts: z.array(z.object({
         id: z.number(),
         name: z.string(),
@@ -1154,24 +2503,35 @@ export const Actions = {
     async handler(ctx, args) {
       await requireAdmin(ctx, args.adminToken);
       const db = ctx.db<typeof schema>();
+      // ترتيب ثابت بالمعرّف الفريد: الدفعات بـoffset ما بتكررش ولا
+      // بتسقط حسابات طول ما القائمة ثابتة بين الطلبات
       const accs = await db.select().from(schema.accounts).orderBy(asc(schema.accounts.id));
       const favs = await db.select().from(schema.favorites);
       const favCounts = new Map<number, number>();
       for (const f of favs) favCounts.set(f.accountId, (favCounts.get(f.accountId) ?? 0) + 1);
+      const accountsPageSize = 200;
+      const accountsPage = accs.slice(args.offset, args.offset + accountsPageSize);
+      const accountsNextOffset = args.offset + accountsPage.length;
       const fps = await db.select().from(schema.footprints);
       const mqs = await db.select().from(schema.manarQuestions);
       const lb = await db.select().from(schema.leaderboard);
       const reps = await db.select().from(schema.reports);
       return {
         accountsCount: accs.length,
-        favoritesCount: favs.length,
+        // مفضلة المسجلين بس: نطاقات الزوار (السالبة) والمهجور 0 مش في الإحصاء
+        favoritesCount: favs.filter((f) => isRegisteredAccountId(f.accountId)).length,
         footprintsPending: fps.filter((f) => f.status === "pending").length,
         footprintsApproved: fps.filter((f) => f.status === "approved").length,
         manarPending: mqs.filter((q) => q.status === "pending").length,
-        leaderboardAccounts: lb.length,
+        leaderboardAccounts: lb.filter((r) => isRegisteredAccountId(r.accountId)).length,
         reportsPending: reps.filter((r) => r.status === "pending").length,
         suspendedCount: accs.filter((a) => isAccountSuspended(a)).length,
-        accounts: accs.slice(0, 200).map((a) => ({
+        accountsTotal: accs.length,
+        accountsOffset: args.offset,
+        accountsPageSize,
+        accountsHasMore: accountsNextOffset < accs.length,
+        accountsNextOffset,
+        accounts: accountsPage.map((a) => ({
           id: a.id,
           name: a.name,
           email: a.email,
@@ -1188,7 +2548,7 @@ export const Actions = {
   }),
 
   adminDeleteAccount: defineAction({
-    description: "Admin-only: permanently deletes a user account and all its data (sessions, favorites, preferences/progress, leaderboard row, footprints and their reactions, Manar questions, legacy password-reset rows) — the same cascade as a user deleting their own account, without needing the account's password. Requires a valid admin session.",
+    description: "Admin-only: permanently deletes a user account and its server data — sessions, favorites, preferences/progress, both leaderboard rows («فليتنافس المتنافسون» and the «مسابقات دينية» quiz leaderboard), footprints and their reactions, Manar questions, legacy password-reset rows, reports filed by or about the account, blocks in both directions, in-app notifications, Web Push subscriptions, FCM device tokens, crash reports linked to the account, the account's rate-limit rows (login/registration counters keyed by its email hash, its crash-report and duplicate-report counters, and its in-session current-password counters — global rate-limit rows are kept), and the stored bytes of the profile photo and footprint photos — the same cascade as a user deleting their own account, without needing the account's password. Mushaf bookmarks are device-only and are not touched by the server. Requires a valid admin session.",
     request: z.object({ adminToken: z.string().max(200).default(""), accountId: z.number().int().min(1) }),
     response: z.object({ ok: z.boolean(), error: z.string() }),
     async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
@@ -1198,6 +2558,13 @@ export const Actions = {
       if (!rows[0]) return { ok: false, error: "الحساب غير موجود" };
       const accountId = args.accountId;
       const myFootprints = await db.select().from(schema.footprints).where(eq(schema.footprints.accountId, accountId));
+      // مفاتيح بايتات الصور بتتجمع قبل حذف أي صف (المفتاح المحفوظ + المفتاح
+      // الثابت لكل حساب/بصمة، عشان أي بايتات يتيمة من رفع قديم تتنضف كمان)
+      const photoKeys = [
+        rows[0].photoBlobKey,
+        `account-photos/${accountId}`,
+        ...myFootprints.flatMap((f) => [f.photoBlobKey, `footprint-photos/${f.id}`]),
+      ];
       for (const f of myFootprints) {
         await db.delete(schema.footprintReactions).where(eq(schema.footprintReactions.itemId, f.id));
       }
@@ -1216,8 +2583,16 @@ export const Actions = {
       await db.delete(schema.appNotifications).where(eq(schema.appNotifications.accountId, accountId));
       await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.accountId, accountId));
       await db.delete(schema.fcmTokens).where(eq(schema.fcmTokens.accountId, accountId));
+      // تقارير أعطال الحساب بتتمسح معاه: مفيش سبب تشخيصي موثق للاحتفاظ
+      // بيها بعد حذف صاحبها، و«كل بياناته» لازم تبقى صادقة
+      await db.delete(schema.crashReports).where(eq(schema.crashReports.accountId, accountId));
+      // صفوف حدود الحساب (دخول/إنشاء ببصمة بريده، أعطال وتكرارها،
+      // محاولات كلمة المرور الحالية): لا قفل ولا بصمة بريد بتفضل بعده،
+      // والصفوف العامة مش بتاعته وبتفضل
+      await deleteAccountRateLimits(db, accountId, rows[0].email);
       await db.delete(schema.sessions).where(eq(schema.sessions.accountId, accountId));
       await db.delete(schema.accounts).where(eq(schema.accounts.id, accountId));
+      await deletePhotoBlobs(ctx, photoKeys);
       ctx.invalidateQueries();
       return { ok: true, error: "" };
     },
@@ -1257,18 +2632,20 @@ export const Actions = {
   }),
 
   saveProgress: defineAction({
-    description: "Saves the reading progress (wird, khatma, azkar, stories, mushaf bookmarks, chick message inbox archive) for the account owning the session token (or the guest scope).",
+    description: "Saves the reading progress (wird, khatma, azkar, stories, chick message inbox archive) for the scope owning the token — a signed-in account or the per-device guest scope of a guest-<uuid> token. An empty token (old client) succeeds with no server effect; a dead session token is rejected as an expired session. Mushaf bookmarks are device-only and are not part of the synced progress (the legacy progress.bookmarks/scanBookmark/wirdBookmark fields are emptied by the client and stripped again by the server before saving, so they are never saved or synced).",
     request: z.object({ token: z.string().max(200).default(""), progressJson: z.string().max(60000) }),
     response: okResponse,
     async handler(ctx, args): Promise<{ ok: true }> {
       const db = ctx.db<typeof schema>();
-      const accountId = await accountIdForToken(ctx, args.token);
+      const accountId = await writeAccountId(ctx, args.token);
+      if (accountId === schema.GUEST_ACCOUNT_ID) return { ok: true }; // فارغ قديم: نجاح بلا أثر
+      const progressJson = sanitizeProgressJson(args.progressJson);
       await db
         .insert(schema.userData)
-        .values({ key: "progress", accountId, value: args.progressJson, updatedAt: new Date() })
+        .values({ key: "progress", accountId, value: progressJson, updatedAt: new Date() })
         .onConflictDoUpdate({
           target: [schema.userData.key, schema.userData.accountId],
-          set: { value: args.progressJson, updatedAt: new Date() },
+          set: { value: progressJson, updatedAt: new Date() },
         });
       ctx.invalidateQueries();
       return { ok: true };
@@ -1276,7 +2653,7 @@ export const Actions = {
   }),
 
   registerAccount: defineAction({
-    description: "Creates a new user account with name, email, birth date, optional profile photo, a PBKDF2-hashed password (never stored in plain text), and the user's own security question for password recovery (the answer is stored only as a PBKDF2 hash, never in plain text and never returned), then starts a login session. The security question/answer pair is required by the current client; both may be empty only from older app versions, and such accounts are asked to set a question at first sign-in.",
+    description: "Creates a new user account with name, email, birth date, optional profile photo, a PBKDF2-hashed password (never stored in plain text), and the user's own security question for password recovery (the answer is stored only as a PBKDF2 hash, never in plain text and never returned), then starts a login session. The security question/answer pair is required by the current client; both may be empty only from older app versions, and such accounts are asked to set a question at first sign-in. Creation is rate-limited server-side (no client IP is available in the action context): 5 failed attempts for the same email within 15 minutes lock that email's registration for 15 minutes (30 on repeat), and a generous global window allows at most 30 successful creations per hour; Arabic errors state the wait, and a success clears the per-email counter.",
     request: z.object({
       name: z.string().trim().min(1).max(100),
       email: z.string().trim().toLowerCase().email().max(254),
@@ -1300,8 +2677,24 @@ export const Actions = {
       if (securityQuestion !== "" && securityQuestion.length < 3) return fail("سؤال الأمان قصير قوي، اكتبه أوضح من كده");
       if (securityAnswer !== "" && normalizeSecurityAnswer(securityAnswer).length < 2) return fail("إجابة سؤال الأمان قصيرة قوي، اكتب إجابة تفتكرها");
       const db = ctx.db<typeof schema>();
+      await pruneRateLimits(db);
+      const registerKey = `register:${await rateKeyHash(args.email)}`;
+      const registerLock = await rateLockStatus(db, registerKey);
+      if (registerLock.locked) {
+        return fail(`محاولات إنشاء حساب كتير بالبريد ده — الإنشاء واقف مؤقتًا، جرّب تاني بعد ${rateWaitLabel(registerLock.retryAfterMs)}`);
+      }
+      const failCounted = async (error: string): Promise<AuthResult> => {
+        const r = await recordRateFailure(db, registerKey);
+        return fail(r.locked ? `${error} — ودي كانت آخر محاولة، إنشاء الحساب بالبريد ده وقف مؤقتًا، جرّب تاني بعد ${rateWaitLabel(r.retryAfterMs)}` : error);
+      };
       const existing = await db.select().from(schema.accounts).where(eq(schema.accounts.email, args.email));
-      if (existing.length > 0) return fail("هذا البريد مسجّل من قبل، جرّب تسجيل الدخول");
+      if (existing.length > 0) return failCounted("هذا البريد مسجّل من قبل، جرّب تسجيل الدخول");
+      // نافذة عامة سخية (مفيش IP في سياق الفعل): بتمنع فيضان إنشاء حسابات
+      // آلي ببريد متغير، و٣٠ حسابًا في الساعة فوق أي استخدام طبيعي حالي.
+      const globalQuota = await consumeRateQuota(db, "register:global", REGISTER_GLOBAL_MAX_PER_HOUR, RATE_HOUR_MS);
+      if (!globalQuota.allowed) {
+        return fail(`إنشاء الحسابات واقف مؤقتًا عشان محاولات كتير في وقت قصير، جرّب تاني بعد ${rateWaitLabel(globalQuota.retryAfterMs)}`);
+      }
       const passwordHash = await hashAccountPassword(args.password);
       const securityAnswerHash = securityAnswer !== "" ? await hashSecurityAnswer(securityAnswer) : "";
       const inserted = await db
@@ -1309,7 +2702,8 @@ export const Actions = {
         .values({ name: args.name, email: args.email, passwordHash, birthDate: args.birthDate, securityQuestion, securityAnswerHash })
         .returning();
       const row = inserted[0];
-      if (!row) return fail("تعذر إنشاء الحساب، حاول مرة أخرى");
+      if (!row) return failCounted("تعذر إنشاء الحساب، حاول مرة أخرى");
+      await clearRateLimit(db, registerKey);
       let accountRow = row;
       if (args.photoBase64) {
         try {
@@ -1333,7 +2727,7 @@ export const Actions = {
   }),
 
   loginAccount: defineAction({
-    description: "Signs in with email and password (verified against the stored PBKDF2 hash) and starts a login session.",
+    description: "Signs in with email and password (verified against the stored PBKDF2 hash) and starts a login session (sessions expire 90 days after creation). Failed attempts are rate-limited server-side per account email: 5 failures within 15 minutes lock sign-in for that email for 15 minutes (30 on a repeat lock without a success between), with an Arabic message stating the wait and remaining attempts; a success clears the counter. Security-question recovery is not blocked by this lock.",
     request: z.object({
       email: z.string().trim().toLowerCase().email().max(254),
       password: z.string().min(1).max(200),
@@ -1342,12 +2736,33 @@ export const Actions = {
     async handler(ctx, args): Promise<AuthResult> {
       const fail = (error: string): AuthResult => ({ ok: false, error, token: "", account: null });
       const db = ctx.db<typeof schema>();
+      await pruneRateLimits(db);
+      const loginKey = `login:${await rateKeyHash(args.email)}`;
+      const lock = await rateLockStatus(db, loginKey);
+      if (lock.locked) {
+        return fail(`محاولات دخول غلط كتير — الدخول للحساب ده واقف مؤقتًا، جرّب تاني بعد ${rateWaitLabel(lock.retryAfterMs)}، أو استرجع كلمة المرور بسؤال الأمان`);
+      }
       const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.email, args.email));
       const row = rows[0];
-      if (!row) return fail("لا يوجد حساب بهذا البريد، أنشئ حسابًا جديدًا أولًا");
+      if (!row) {
+        const r = await recordRateFailure(db, loginKey);
+        return fail(`لا يوجد حساب بهذا البريد، أنشئ حسابًا جديدًا أولًا${r.locked ? ` — ومحاولات الدخول بالبريد ده وقفت مؤقتًا، جرّب تاني بعد ${rateWaitLabel(r.retryAfterMs)}` : ""}`);
+      }
       const valid = await verifyAccountPassword(args.password, row.passwordHash);
-      if (!valid) return fail("كلمة المرور غير صحيحة");
+      if (!valid) {
+        const r = await recordRateFailure(db, loginKey);
+        return fail(`كلمة المرور غير صحيحة${rateFailureSuffix(r)}`);
+      }
+      // كلمة المرور صح: العداد بيتصفّر حتى لو الحساب موقوف (الإيقاف مش غلطة دخول)
+      await clearRateLimit(db, loginKey);
       if (isAccountSuspended(row)) return fail(suspensionMessage(row));
+      // تنظيف انتهازي لجلسات الحساب المنتهية (٩٠ يومًا) عند دخول جديد
+      const mySessions = await db.select().from(schema.sessions).where(eq(schema.sessions.accountId, row.id));
+      for (const sess of mySessions) {
+        if (isSessionExpired(sess.createdAt)) {
+          await db.delete(schema.sessions).where(eq(schema.sessions.token, sess.token));
+        }
+      }
       const token = newSessionToken();
       await db.insert(schema.sessions).values({ token, accountId: row.id });
       return { ok: true, error: "", token, account: await accountOut(ctx, row) };
@@ -1355,14 +2770,13 @@ export const Actions = {
   }),
 
   getAccount: defineAction({
-    description: "Returns the signed-in account for a session token, or account:null when the token is missing or expired.",
+    description: "Returns the signed-in account for a session token, or account:null when the token is missing or expired (account sessions expire 90 days after creation; an expired token is rejected and its session row deleted).",
     request: z.object({ token: z.string().max(200) }),
     response: z.object({ account: accountSchema.nullable() }),
     async handler(ctx, args): Promise<{ account: z.infer<typeof accountSchema> | null }> {
       if (!args.token) return { account: null };
       const db = ctx.db<typeof schema>();
-      const sess = await db.select().from(schema.sessions).where(eq(schema.sessions.token, args.token));
-      const s = sess[0];
+      const s = await liveSessionRow(ctx, args.token);
       if (!s) return { account: null };
       const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.id, s.accountId));
       const row = rows[0];
@@ -1372,7 +2786,7 @@ export const Actions = {
   }),
 
   updateAccount: defineAction({
-    description: "Updates the signed-in account: name, birth date, profile photo (replace or remove), optionally the password after verifying the current one (stored PBKDF2-hashed), and optionally the security question and its answer for password recovery — setting or changing them also requires the current password, and the answer is stored only as a PBKDF2 hash. Empty security fields keep the existing question.",
+    description: "Updates the signed-in account: name, birth date, profile photo (replace overwrites the stored bytes and deletes any older blob under a different key; remove deletes the stored photo bytes), optionally the password after verifying the current one (stored PBKDF2-hashed; changing it ends every other session of the account and keeps the current one), and optionally the security question and its answer for password recovery — setting or changing them also requires the current password, and the answer is stored only as a PBKDF2 hash. Empty security fields keep the existing question. Wrong current-password attempts for either sensitive change are rate-limited server-side under one per-account key separate from sign-in, account deletion, and security-question recovery: 5 failures within 15 minutes lock both changes for 15 minutes (30 on a repeat lock without a success between), checked before the password verification, with an Arabic message stating the wait; a success clears the counter, and a successful password change also clears the deletion counter since the old password is gone. An expired session token (90 days after creation) is rejected and deleted.",
     request: z.object({
       token: z.string().min(1).max(200),
       name: z.string().trim().min(1).max(100),
@@ -1388,8 +2802,7 @@ export const Actions = {
     async handler(ctx, args): Promise<AuthResult> {
       const fail = (error: string): AuthResult => ({ ok: false, error, token: "", account: null });
       const db = ctx.db<typeof schema>();
-      const sess = await db.select().from(schema.sessions).where(eq(schema.sessions.token, args.token));
-      const s = sess[0];
+      const s = await liveSessionRow(ctx, args.token);
       if (!s) return fail("انتهت الجلسة، سجّل الدخول مرة أخرى");
       const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.id, s.accountId));
       const row = rows[0];
@@ -1400,28 +2813,51 @@ export const Actions = {
         birthDate: args.birthDate,
         updatedAt: new Date(),
       };
-      if (args.newPassword) {
-        if (args.newPassword.length < 6) return fail("كلمة المرور الجديدة قصيرة، ٦ أحرف على الأقل");
-        const validCurrent = await verifyAccountPassword(args.currentPassword, row.passwordHash);
-        if (!validCurrent) return fail("كلمة المرور الحالية غير صحيحة");
-        patch.passwordHash = await hashAccountPassword(args.newPassword);
-      }
-      // وضع سؤال الأمان أول مرة (حساب قديم) أو تغييره من الملف: السؤال
-      // والإجابة مع بعض، وبكلمة المرور الحالية — جلسة مسروقة لوحدها ما
-      // تقدرش تزرع سؤال أمان يقفل الاسترجاع على صاحبه. الحقول الفاضية
-      // معناها «سيب السؤال الحالي زي ما هو».
+      // التغييرات الحساسة (كلمة المرور و/أو سؤال الأمان) بتتطلب كلمة
+      // المرور الحالية: وضع سؤال الأمان أول مرة (حساب قديم) أو تغييره
+      // من الملف بالسؤال والإجابة مع بعض — جلسة مسروقة لوحدها ما تقدرش
+      // تزرع سؤال أمان يقفل الاسترجاع على صاحبه، والحقول الفاضية
+      // معناها «سيب السؤال الحالي زي ما هو». صحة الحقول بتتفحص الأول
+      // فلا طلب ناقص بيتحسب محاولة، وبعدين قفل محاولات كلمة المرور
+      // الحالية (مفتاح واحد للعمليتين لكل حساب، منفصل عن الدخول
+      // والحذف والاسترجاع) بيتفحص قبل التحقق الثقيل PBKDF2، والتحقق
+      // نفسه مرة واحدة حتى لو التغييرين في طلب واحد.
+      const wantsPasswordChange = args.newPassword !== "";
       const nextSecurityQuestion = args.securityQuestion.trim();
       const nextSecurityAnswer = args.securityAnswer.trim();
-      if (nextSecurityQuestion !== "" || nextSecurityAnswer !== "") {
+      const wantsSecurityChange = nextSecurityQuestion !== "" || nextSecurityAnswer !== "";
+      if (wantsPasswordChange && args.newPassword.length < 6) {
+        return fail("كلمة المرور الجديدة قصيرة، ٦ أحرف على الأقل");
+      }
+      if (wantsSecurityChange) {
         if (nextSecurityQuestion === "" || nextSecurityAnswer === "") return fail("اكتب سؤال الأمان وإجابته مع بعض");
         if (nextSecurityQuestion.length < 3) return fail("سؤال الأمان قصير قوي، اكتبه أوضح من كده");
         if (normalizeSecurityAnswer(nextSecurityAnswer).length < 2) return fail("إجابة سؤال الأمان قصيرة قوي، اكتب إجابة تفتكرها");
+      }
+      if (wantsPasswordChange || wantsSecurityChange) {
+        const operation = wantsPasswordChange && wantsSecurityChange
+          ? "تغيير كلمة المرور وسؤال الأمان"
+          : wantsPasswordChange ? "تغيير كلمة المرور" : "حفظ سؤال الأمان";
+        await pruneRateLimits(db);
+        const rateKey = accountUpdatePasswordRateKey(row.id);
+        const lock = await rateLockStatus(db, rateKey);
+        if (lock.locked) return fail(currentPasswordLockError(operation, lock.retryAfterMs));
         const validCurrent = await verifyAccountPassword(args.currentPassword, row.passwordHash);
-        if (!validCurrent) return fail("اكتب كلمة المرور الحالية صح عشان تحفظ سؤال الأمان");
-        patch.securityQuestion = nextSecurityQuestion;
-        patch.securityAnswerHash = await hashSecurityAnswer(nextSecurityAnswer);
-        patch.securityAnswerAttempts = 0;
-        patch.securityAnswerLockedUntil = null;
+        if (!validCurrent) {
+          const r = await recordRateFailure(db, rateKey);
+          const base = wantsSecurityChange && !wantsPasswordChange
+            ? "اكتب كلمة المرور الحالية صح عشان تحفظ سؤال الأمان"
+            : "كلمة المرور الحالية غير صحيحة";
+          return fail(`${base}${currentPasswordFailureSuffix(r, operation)}`);
+        }
+        await clearRateLimit(db, rateKey);
+        if (wantsPasswordChange) patch.passwordHash = await hashAccountPassword(args.newPassword);
+        if (wantsSecurityChange) {
+          patch.securityQuestion = nextSecurityQuestion;
+          patch.securityAnswerHash = await hashSecurityAnswer(nextSecurityAnswer);
+          patch.securityAnswerAttempts = 0;
+          patch.securityAnswerLockedUntil = null;
+        }
       }
       if (args.photoAction === "remove") {
         patch.photoBlobKey = null;
@@ -1438,13 +2874,31 @@ export const Actions = {
         .where(eq(schema.accounts.id, row.id))
         .returning();
       const newRow = updated[0] ?? row;
+      // تغيير كلمة المرور من داخل الحساب بينهي كل الجلسات الأخرى وبيبقي
+      // الجلسة الحالية شغالة — جلسة مسروقة ما تفضلش عايشة بعد التغيير.
+      if (patch.passwordHash) {
+        await db.delete(schema.sessions)
+          .where(and(eq(schema.sessions.accountId, row.id), ne(schema.sessions.token, args.token)));
+        // كلمة المرور القديمة راحت، فقفل محاولات حذف الحساب اللي اتبنى
+        // على تخمينها بيتصفّر معاها — صاحب الحساب ما يفضلش مقفولًا عن
+        // الحذف بكلمته الجديدة بسبب محاولات على القديمة
+        await clearRateLimit(db, accountDeletePasswordRateKey(row.id));
+      }
+      // إزالة الصورة الشخصية بتمسح بايتاتها من المخزن مش بس المفتاح من الصف،
+      // والاستبدال بيكتب فوق نفس المفتاح الثابت — ولو المفتاح القديم مختلف
+      // (رفع قديم) بايتاته بتتمسح عشان ما تفضلش يتيمة قابلة للجلب
+      if (args.photoAction === "remove") {
+        await deletePhotoBlobs(ctx, [row.photoBlobKey, `account-photos/${row.id}`]);
+      } else if (args.photoAction === "replace" && args.photoBase64 && row.photoBlobKey && row.photoBlobKey !== patch.photoBlobKey) {
+        await deletePhotoBlobs(ctx, [row.photoBlobKey]);
+      }
       ctx.invalidateQueries();
       return { ok: true, error: "", token: args.token, account: await accountOut(ctx, newRow) };
     },
   }),
 
   syncCompetition: defineAction({
-    description: "Syncs the signed-in account's weekly competition points and leaderboard visibility choice for the section «فليتنافس المتنافسون»; guests (no valid session) are ignored.",
+    description: "Syncs the signed-in account's weekly competition points and leaderboard visibility choice for the section «فليتنافس المتنافسون»; guests (empty token or guest-<uuid> token) are ignored and never enter the board, and a dead session token is rejected. The server validates weekKey: only the current Saturday week (UTC) or one week either side for timezone/midnight differences is accepted, anything else is ignored without writing. Points are capped by what the account's server-synced progress verifies for the same week (progress.comp.weekPoints plus a generous allowance for points whose progress save has not landed yet, so normal client sync order is not broken); progress itself is client-authored, so this bounds leaderboard-only inflation, not a modified client forging consistent progress.",
     request: z.object({
       token: z.string().max(200).default(""),
       weekKey: z.string().min(1).max(20),
@@ -1454,17 +2908,22 @@ export const Actions = {
     response: okResponse,
     async handler(ctx, args): Promise<{ ok: true }> {
       const db = ctx.db<typeof schema>();
-      const accountId = await accountIdForToken(ctx, args.token);
-      if (accountId === schema.GUEST_ACCOUNT_ID) return { ok: true };
+      const accountId = await writeAccountId(ctx, args.token);
+      // زائر (فارغ أو guest-<uuid>): ما بيدخلش اللوحة أبدًا
+      if (!isRegisteredAccountId(accountId)) return { ok: true };
       // الحساب الموقوف ما بيظهرش في لوحة المنافسة طول إيقافه
       const meRow = await accountRowById(db, accountId);
       if (meRow && isAccountSuspended(meRow)) return { ok: true };
+      // أسبوع مش الحالي (±أسبوع لفروق المنطقة الزمنية): تجاهل بلا كتابة،
+      // نجاح بلا أثر زي الزائر والموقوف عشان طابور مزامنة العميل ما يعلّقش
+      if (!isAcceptableWeekKey(args.weekKey)) return { ok: true };
+      const points = await verifiedLeaderboardPoints(db, accountId, "comp", args.weekKey, args.points);
       await db
         .insert(schema.leaderboard)
-        .values({ accountId, weekKey: args.weekKey, points: args.points, visible: args.visible ? 1 : 0, updatedAt: new Date() })
+        .values({ accountId, weekKey: args.weekKey, points, visible: args.visible ? 1 : 0, updatedAt: new Date() })
         .onConflictDoUpdate({
           target: schema.leaderboard.accountId,
-          set: { weekKey: args.weekKey, points: args.points, visible: args.visible ? 1 : 0, updatedAt: new Date() },
+          set: { weekKey: args.weekKey, points, visible: args.visible ? 1 : 0, updatedAt: new Date() },
         });
       ctx.invalidateQueries();
       return { ok: true };
@@ -1472,7 +2931,7 @@ export const Actions = {
   }),
 
   getLeaderboard: defineAction({
-    description: "Returns the weekly leaderboard for «فليتنافس المتنافسون»: visible accounts of the given week ordered by points with names and profile photos, plus the caller's own points and rank (rank is 0 when the caller is hidden or has no account).",
+    description: "Returns the weekly leaderboard for «فليتنافس المتنافسون»: visible accounts of the given week ordered by points with names and profile photos, the caller's own points and rank (rank is 0 when the caller is hidden or has no account), and collectiveWeekPoints — the server-computed sum of the given week's points over every synced registered account, including accounts hidden from the board, as one anonymous total with no names or individual points.",
     request: z.object({
       token: z.string().max(200).default(""),
       weekKey: z.string().min(1).max(20),
@@ -1488,6 +2947,7 @@ export const Actions = {
       myPoints: z.number(),
       myRank: z.number(),
       myVisible: z.boolean(),
+      collectiveWeekPoints: z.number(),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -1496,6 +2956,7 @@ export const Actions = {
       const myBlockedL = await blockedIdsFor(db, myId);
       const suspendedIdsL = await suspendedAccountIds(db);
       const visibleRows = rows
+        .filter((r) => isRegisteredAccountId(r.accountId))
         .filter((r) => r.visible === 1)
         .filter((r) => r.accountId === myId || (!myBlockedL.has(r.accountId) && !suspendedIdsL.has(r.accountId)))
         .sort((a, b) => b.points - a.points || a.accountId - b.accountId);
@@ -1516,17 +2977,25 @@ export const Actions = {
       }));
       const mine = rows.find((r) => r.accountId === myId);
       const myRank = mine && mine.visible === 1 ? visibleRows.findIndex((r) => r.accountId === myId) + 1 : 0;
+      // الهدف الجماعي: مجموع نقاط الأسبوع من كل الصفوف المتزامنة فعلًا
+      // (بما فيها المخفي عن اللوحة والمحظور عند الطالب والموقوف — مجموع
+      // مجهول واحد ثابت لكل الطالبين، من غير أسماء ولا نقاط فردية)،
+      // لا أول ٥٠ ظاهرًا بس. صفوف غير المسجلين مستبعدة دفاعيًا.
+      const collectiveWeekPoints = rows
+        .filter((r) => isRegisteredAccountId(r.accountId))
+        .reduce((sum, r) => sum + r.points, 0);
       return {
         entries,
         myPoints: mine ? mine.points : 0,
         myRank,
         myVisible: mine ? mine.visible === 1 : true,
+        collectiveWeekPoints,
       };
     },
   }),
 
   syncQuizLeaderboard: defineAction({
-    description: "Syncs the signed-in account's weekly «مسابقات دينية» quiz points and leaderboard visibility choice; guests (no valid session) and suspended accounts are ignored.",
+    description: "Syncs the signed-in account's weekly «مسابقات دينية» quiz points and leaderboard visibility choice; guests (empty token or guest-<uuid> token) and suspended accounts are ignored and never enter the board, and a dead session token is rejected. The server validates weekKey: only the current Saturday week (UTC) or one week either side for timezone/midnight differences is accepted, anything else is ignored without writing. Points are capped by what the account's server-synced progress verifies for the same week (progress.quiz.weekPoints plus a generous allowance for points whose progress save has not landed yet, so normal client sync order is not broken); progress itself is client-authored, so this bounds leaderboard-only inflation, not a modified client forging consistent progress.",
     request: z.object({
       token: z.string().max(200).default(""),
       weekKey: z.string().min(1).max(20),
@@ -1536,17 +3005,21 @@ export const Actions = {
     response: okResponse,
     async handler(ctx, args): Promise<{ ok: true }> {
       const db = ctx.db<typeof schema>();
-      const accountId = await accountIdForToken(ctx, args.token);
-      if (accountId === schema.GUEST_ACCOUNT_ID) return { ok: true };
+      const accountId = await writeAccountId(ctx, args.token);
+      // زائر (فارغ أو guest-<uuid>): ما بيدخلش اللوحة أبدًا
+      if (!isRegisteredAccountId(accountId)) return { ok: true };
       // الحساب الموقوف ما بيظهرش في لوحة صدارة المسابقات طول إيقافه
       const meRow = await accountRowById(db, accountId);
       if (meRow && isAccountSuspended(meRow)) return { ok: true };
+      // أسبوع مش الحالي (±أسبوع لفروق المنطقة الزمنية): تجاهل بلا كتابة
+      if (!isAcceptableWeekKey(args.weekKey)) return { ok: true };
+      const points = await verifiedLeaderboardPoints(db, accountId, "quiz", args.weekKey, args.points);
       await db
         .insert(schema.quizLeaderboard)
-        .values({ accountId, weekKey: args.weekKey, points: args.points, visible: args.visible ? 1 : 0, updatedAt: new Date() })
+        .values({ accountId, weekKey: args.weekKey, points, visible: args.visible ? 1 : 0, updatedAt: new Date() })
         .onConflictDoUpdate({
           target: schema.quizLeaderboard.accountId,
-          set: { weekKey: args.weekKey, points: args.points, visible: args.visible ? 1 : 0, updatedAt: new Date() },
+          set: { weekKey: args.weekKey, points, visible: args.visible ? 1 : 0, updatedAt: new Date() },
         });
       ctx.invalidateQueries();
       return { ok: true };
@@ -1578,6 +3051,7 @@ export const Actions = {
       const myBlockedL = await blockedIdsFor(db, myId);
       const suspendedIdsL = await suspendedAccountIds(db);
       const visibleRows = rows
+        .filter((r) => isRegisteredAccountId(r.accountId))
         .filter((r) => r.visible === 1)
         .filter((r) => r.accountId === myId || (!myBlockedL.has(r.accountId) && !suspendedIdsL.has(r.accountId)))
         .sort((a, b) => b.points - a.points || a.accountId - b.accountId);
@@ -1622,12 +3096,15 @@ export const Actions = {
   }),
 
   exportBackup: defineAction({
-    description: "Exports the current data scope's (signed-in account, or guest when no valid token) full backup as one JSON string: favorites, mushaf bookmarks and all reading progress, and preferences/settings. Account name/email/birth date are included for identification only — never the password hash or the profile photo bytes.",
+    description: "Exports the current data scope's (signed-in account, or the per-device guest scope of a guest-<uuid> token; an empty token from an old client and a dead session token are both rejected instead of exporting the legacy shared scope) full backup as one JSON string: favorites, all reading progress, and preferences/settings. Mushaf bookmarks are device-only and are excluded from the backup. Account name/email/birth date are included for identification only — never the password hash or the profile photo bytes.",
     request: z.object({ token: z.string().max(200).default("") }),
     response: z.object({ ok: z.boolean(), error: z.string(), backupJson: z.string() }),
     async handler(ctx, args): Promise<{ ok: boolean; error: string; backupJson: string }> {
       const db = ctx.db<typeof schema>();
-      const accountId = await accountIdForToken(ctx, args.token);
+      const scope = await resolveAccountScope(ctx, args.token);
+      if (scope.deadToken) return { ok: false, error: SESSION_EXPIRED_ERROR, backupJson: "" };
+      if (scope.kind === "empty") return { ok: false, error: EMPTY_GUEST_TOKEN_ERROR, backupJson: "" };
+      const accountId = scope.accountId;
       const favs = await db
         .select()
         .from(schema.favorites)
@@ -1645,7 +3122,7 @@ export const Actions = {
         }
       };
       let account: { name: string; email: string; birthDate: string } | null = null;
-      if (accountId !== schema.GUEST_ACCOUNT_ID) {
+      if (isRegisteredAccountId(accountId)) {
         const accs = await db.select().from(schema.accounts).where(eq(schema.accounts.id, accountId));
         const acc = accs[0];
         if (acc) account = { name: acc.name, email: acc.email, birthDate: acc.birthDate };
@@ -1662,22 +3139,31 @@ export const Actions = {
           body: f.body,
           meta: f.meta,
         })),
-        prefs: parseOrNull(byKey.get("prefs")),
-        progress: parseOrNull(byKey.get("progress")),
+        prefs: sanitizePrefsValue(parseOrNull(byKey.get("prefs"))),
+        progress: sanitizeProgressValue(parseOrNull(byKey.get("progress"))),
       };
       return { ok: true, error: "", backupJson: JSON.stringify(backup) };
     },
   }),
 
   importBackup: defineAction({
-    description: "Restores a backup file produced by exportBackup into the current data scope (signed-in account, or guest when no valid token), replacing that scope's favorites, preferences, and progress (bookmarks included) with the file's contents after validating its format and every field's limits.",
+    description: "Restores a backup file produced by exportBackup into the current data scope (signed-in account, or the per-device guest scope of a guest-<uuid> token; an empty token from an old client and a dead session token are both rejected and nothing is written to the legacy shared scope), replacing that scope's favorites, preferences, and progress with the file's contents after validating its format and every field's limits. Mushaf bookmarks are device-only and are neither in the backup nor restored by it.",
     request: z.object({
       token: z.string().max(200).default(""),
-      backupJson: z.string().min(1).max(400000),
+      // حد جسم النسخة لازم يستوعب أقصى prefs شرعية (PREFS_JSON_MAX)
+      // والتقدم (٦٠ ألفًا) والمفضلة والغلاف، وإلا رفع حد prefs يبقى بلا معنى؛
+      // وبعد رفع حدود حقول المفضلة لأقصى مركّب شرعي (عنوان/جسم/مصدر
+      // ≈٦١ ألفًا للعنصر بحدوده القصوى مجتمعة) الحد ٣ ملايين لسه
+      // متناسقًا: حتى مع أقصى prefs وتقدم بيتبقى ≈٢٫٢٤ مليون للمفضلة،
+      // أي عشرات العناصر بأقصى حدودها، ولسه محدودًا
+      backupJson: z.string().min(1).max(3000000),
     }),
     response: z.object({ ok: z.boolean(), error: z.string(), favoritesCount: z.number() }),
     async handler(ctx, args): Promise<{ ok: boolean; error: string; favoritesCount: number }> {
       const fail = (error: string): { ok: boolean; error: string; favoritesCount: number } => ({ ok: false, error, favoritesCount: 0 });
+      const scope = await resolveAccountScope(ctx, args.token);
+      if (scope.deadToken) return fail(SESSION_EXPIRED_ERROR);
+      if (scope.kind === "empty") return fail(EMPTY_GUEST_TOKEN_ERROR);
       let parsed: unknown;
       try {
         parsed = JSON.parse(args.backupJson);
@@ -1702,21 +3188,23 @@ export const Actions = {
         const itemKey = raw.itemKey; const itemType = raw.itemType; const title = raw.title; const body = raw.body; const meta = raw.meta;
         if (typeof itemKey !== "string" || itemKey.length < 1 || itemKey.length > 200) return fail("فيه عنصر مفضلة غير سليم في الملف");
         if (typeof itemType !== "string" || itemType.length < 1 || itemType.length > 40) return fail("فيه عنصر مفضلة غير سليم في الملف");
-        if (typeof title !== "string" || title.length < 1 || title.length > 300) return fail("فيه عنصر مفضلة غير سليم في الملف");
-        if (typeof body !== "string" || body.length < 1 || body.length > 20000) return fail("فيه عنصر مفضلة غير سليم في الملف");
-        if (meta !== undefined && (typeof meta !== "string" || meta.length > 500)) return fail("فيه عنصر مفضلة غير سليم في الملف");
+        // نفس حدود toggleFavorite (FAVORITE_*_MAX): مفضلة شرعية
+        // مركّبة اتصدّرت ما تترفضش عند استيرادها
+        if (typeof title !== "string" || title.length < 1 || title.length > FAVORITE_TITLE_MAX) return fail("فيه عنصر مفضلة غير سليم في الملف");
+        if (typeof body !== "string" || body.length < 1 || body.length > FAVORITE_BODY_MAX) return fail("فيه عنصر مفضلة غير سليم في الملف");
+        if (meta !== undefined && (typeof meta !== "string" || meta.length > FAVORITE_META_MAX)) return fail("فيه عنصر مفضلة غير سليم في الملف");
         if (seenKeys.has(itemKey)) continue;
         seenKeys.add(itemKey);
         favs.push({ itemKey, itemType, title, body, meta: typeof meta === "string" ? meta : "" });
       }
-      // الإعدادات والتقدم (وفيه العلامات): كائنات JSON سليمة وفي حدود أحجام الحفظ نفسها؛
+      // الإعدادات والتقدم (علامات المصحف على الجهاز فقط وخارج التقدم المزامَن والنسخة الاحتياطية): كائنات JSON سليمة وفي حدود أحجام الحفظ نفسها؛
       // غيابها أو null في الملف معناه الرجوع للافتراضي (مسح بيانات النطاق الحالي منها)
-      const prefsJson = data.prefs == null ? "{}" : isPlainObject(data.prefs) ? JSON.stringify(data.prefs) : null;
-      if (prefsJson === null || prefsJson.length > 4000) return fail("قسم الإعدادات في الملف غير سليم");
-      const progressJson = data.progress == null ? "{}" : isPlainObject(data.progress) ? JSON.stringify(data.progress) : null;
+      const prefsJson = data.prefs == null ? "{}" : isPlainObject(data.prefs) ? JSON.stringify(sanitizePrefsValue(data.prefs)) : null;
+      if (prefsJson === null || prefsJson.length > PREFS_JSON_MAX) return fail("قسم الإعدادات في الملف غير سليم");
+      const progressJson = data.progress == null ? "{}" : isPlainObject(data.progress) ? JSON.stringify(sanitizeProgressValue(data.progress)) : null;
       if (progressJson === null || progressJson.length > 60000) return fail("قسم التقدم في الملف غير سليم");
       const db = ctx.db<typeof schema>();
-      const accountId = await accountIdForToken(ctx, args.token);
+      const accountId = scope.accountId;
       await db.delete(schema.favorites).where(eq(schema.favorites.accountId, accountId));
       if (favs.length > 0) {
         await db.insert(schema.favorites).values(favs.map((f) => ({ ...f, accountId })));
@@ -1862,7 +3350,7 @@ export const Actions = {
   }),
 
   sendTestPush: defineAction({
-    description: "Admin-only: sends a real Web Push test notification from this server to every stored push subscription using the configured VAPID key pair, so the owner can verify closed-app push delivery end to end. Dead subscriptions (404/410 from the push service) are pruned; the response reports how many were delivered, pruned, and failed. The VAPID private key is read server-side only (environment variable or the stored publishing secret) and never leaves the server.",
+    description: "Admin-only: sends a real Web Push test notification from this server to every stored push subscription using the configured VAPID key pair, so the owner can verify closed-app push delivery end to end. Dead subscriptions (404/410 from the push service) and any legacy subscription whose endpoint is not on a known push-service host (never contacted) are pruned; the response reports how many were delivered, pruned, and failed. The VAPID private key is read server-side only (environment variable or the stored publishing secret) and never leaves the server.",
     request: z.object({
       adminToken: z.string().min(1).max(200),
       title: z.string().trim().max(120).default(""),
@@ -1900,7 +3388,7 @@ export const Actions = {
   }),
 
   registerPushSubscription: defineAction({
-    description: "Stores a Web Push subscription (endpoint + encryption keys) for the caller's device so the notification server can reach it with adhan and reminder pushes while the app is closed, once the owner connects the VAPID private key at publish time. The subscription is linked to the signed-in account when a session token is given, otherwise to the guest scope.",
+    description: "Stores a Web Push subscription (endpoint + encryption keys) for the caller's device so the notification server can reach it with adhan and reminder pushes while the app is closed, once the owner connects the VAPID private key at publish time. The subscription is linked to the signed-in account when a valid session token is given, or to the per-device guest scope of a guest-<uuid> token; an empty token from an old client and a dead session token are both rejected without storing or relinking the device. For SSRF safety the endpoint must be HTTPS on a known push-service host only (FCM fcm.googleapis.com, Mozilla updates.push.services.mozilla.com, Apple web.push.apple.com, or a Microsoft WNS *.notify.windows.com host), with no userinfo and no non-443 port; localhost, IP-literal, internal, and unknown hosts are rejected. Each account/guest scope holds at most 20 subscriptions; re-registering an existing endpoint refreshes it even at the cap, while a new one past the cap is rejected until an old device unregisters.",
     request: z.object({
       token: z.string().max(200).default(""),
       endpoint: z.string().trim().min(1).max(2000),
@@ -1910,14 +3398,35 @@ export const Actions = {
     response: z.object({ ok: z.boolean(), error: z.string() }),
     async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
       const db = ctx.db<typeof schema>();
-      const accountId = await accountIdForToken(ctx, args.token);
-      await db
-        .insert(schema.pushSubscriptions)
-        .values({ accountId, endpoint: args.endpoint, p256dh: args.p256dh, auth: args.auth, createdAt: new Date() })
-        .onConflictDoUpdate({
-          target: schema.pushSubscriptions.endpoint,
-          set: { accountId, p256dh: args.p256dh, auth: args.auth },
-        });
+      const scope = await resolveAccountScope(ctx, args.token);
+      if (scope.deadToken) return { ok: false, error: SESSION_EXPIRED_ERROR };
+      if (scope.kind === "empty") return { ok: false, error: EMPTY_GUEST_TOKEN_ERROR };
+      // قائمة مضيفات الدفع المعروفة بس: أي عنوان تاني (داخلي، IP،
+      // HTTP، مضيف مجهول) بيترفض هنا فلا بيتحفظ ولا بيتبعت له بعدين
+      if (!isAllowedPushEndpoint(args.endpoint)) {
+        return { ok: false, error: "رابط اشتراك Push ده مش من خدمة إشعارات معروفة أو شكله غير آمن، فما اتحفظش — فعّل الإشعارات من المتصفح نفسه وحاول تاني" };
+      }
+      const accountId = scope.accountId;
+      // سقف اشتراكات لكل نطاق في جملة واحدة ذرّية: العدّ بيستبعد نفس
+      // الـendpoint فإعادة تسجيل جهاز موجود بتعدّي حتى عند السقف
+      // (تجديد مفاتيحه/ربطه)، وأي endpoint جديد فوق السقف بيترفض
+      // برفض واضح بدل حذف صامت لجهاز قديم، والمتزامن ما يعدّيش السقف
+      const storedRows = await db.all<{ id: number }>(sql`
+        INSERT INTO push_subscriptions (account_id, endpoint, p256dh, auth, created_at)
+        SELECT ${accountId}, ${args.endpoint}, ${args.p256dh}, ${args.auth}, ${Date.now()}
+        WHERE (
+          SELECT COUNT(*) FROM push_subscriptions
+          WHERE account_id = ${accountId} AND endpoint <> ${args.endpoint}
+        ) < ${PUSH_SUBSCRIPTIONS_PER_SCOPE_MAX}
+        ON CONFLICT(endpoint) DO UPDATE SET
+          account_id = excluded.account_id,
+          p256dh = excluded.p256dh,
+          auth = excluded.auth
+        RETURNING id
+      `);
+      if (!storedRows[0]) {
+        return { ok: false, error: `عندك ${arDigits(PUSH_SUBSCRIPTIONS_PER_SCOPE_MAX)} اشتراك Push مسجل بالفعل وهو الحد الأقصى — أوقف إشعارات جهاز قديم الأول وبعدين فعّلها هنا` };
+      }
       ctx.invalidateQueries();
       return { ok: true, error: "" };
     },
@@ -1936,7 +3445,7 @@ export const Actions = {
   }),
 
   registerFcmToken: defineAction({
-    description: "Stores (or refreshes) the Firebase Cloud Messaging registration token of the caller's Android app installation, obtained by the native shell via the Capacitor PushNotifications plugin, so the server can push admin chick messages to that device through FCM while the app is closed. The token is linked to the signed-in account when a session token is given, otherwise to the guest scope; re-registering the same token just refreshes its account link.",
+    description: "Stores (or refreshes) the Firebase Cloud Messaging registration token of the caller's Android app installation, obtained by the native shell via the Capacitor PushNotifications plugin, so the server can push admin chick messages to that device through FCM while the app is closed. The token is linked to the signed-in account when a valid session token is given, or to the per-device guest scope of a guest-<uuid> token; an empty token from an old client and a dead session token are both rejected without storing or relinking the device; re-registering the same token just refreshes its scope link.",
     request: z.object({
       token: z.string().max(200).default(""),
       fcmToken: z.string().trim().min(1).max(500),
@@ -1946,7 +3455,10 @@ export const Actions = {
     response: z.object({ ok: z.boolean(), error: z.string() }),
     async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
       const db = ctx.db<typeof schema>();
-      const accountId = await accountIdForToken(ctx, args.token);
+      const scope = await resolveAccountScope(ctx, args.token);
+      if (scope.deadToken) return { ok: false, error: SESSION_EXPIRED_ERROR };
+      if (scope.kind === "empty") return { ok: false, error: EMPTY_GUEST_TOKEN_ERROR };
+      const accountId = scope.accountId;
       const now = new Date();
       await db
         .insert(schema.fcmTokens)
@@ -2041,7 +3553,7 @@ export const Actions = {
   }),
 
   resetPasswordWithSecurityAnswer: defineAction({
-    description: "Completes «نسيت كلمة المرور» by answering the account's own security question: verifies the answer against its stored PBKDF2 hash (the answer itself is never stored or returned), with at most 5 wrong attempts before recovery locks for 30 minutes, then sets the new PBKDF2-hashed password, ends all the account's other sessions, and signs the user in with a fresh session. No email is sent at any point.",
+    description: "Completes «نسيت كلمة المرور» by answering the account's own security question: verifies the answer against its stored PBKDF2 hash (the answer itself is never stored or returned), with at most 5 wrong attempts before recovery locks for 30 minutes, then sets the new PBKDF2-hashed password, ends all the account's other sessions, clears the sign-in and in-session current-password rate-limit counters (which never block this recovery), and signs the user in with a fresh session. No email is sent at any point.",
     request: z.object({
       email: z.string().trim().toLowerCase().email().max(254),
       answer: z.string().min(1).max(200),
@@ -2092,6 +3604,14 @@ export const Actions = {
         .returning();
       // أي كود استعادة قديم من نظام الإيميل اللي اتشال بيتنضف مع نجاح الاسترجاع
       await db.delete(schema.passwordResets).where(eq(schema.passwordResets.accountId, row.id));
+      // استرجاع ناجح بيصفّر قفل محاولات الدخول كمان: صاحبه أثبت هويته
+      // بسؤال الأمان، فما يفضلش مقفول برّه بكلمة المرور الجديدة. وأقفال
+      // محاولات كلمة المرور الحالية (تحديث/حذف) بتتصفّر معاها لأن كلمة
+      // المرور القديمة اللي اتخمّنت راحت وجلساتها كلها بتنتهي تحت —
+      // وهي أصلًا ما كانتش بتقفل الاسترجاع ده بمفاتيحها المنفصلة.
+      await clearRateLimit(db, `login:${await rateKeyHash(args.email)}`);
+      await clearRateLimit(db, accountUpdatePasswordRateKey(row.id));
+      await clearRateLimit(db, accountDeletePasswordRateKey(row.id));
       await db.delete(schema.sessions).where(eq(schema.sessions.accountId, row.id));
       const token = newSessionToken();
       await db.insert(schema.sessions).values({ token, accountId: row.id });
@@ -2101,7 +3621,7 @@ export const Actions = {
   }),
 
   deleteAccount: defineAction({
-    description: "Permanently deletes the signed-in account after verifying its current password: the account row, all its sessions, its favorites, preferences and progress, its leaderboard row, its «اترك بصمة» items and reactions, and its «اسأل منار» questions are all removed. Shared admin content is untouched.",
+    description: "Permanently deletes the signed-in account after verifying its current password: the account row, all its sessions, its favorites, preferences and progress, both leaderboard rows («فليتنافس المتنافسون» and the «مسابقات دينية» quiz leaderboard), its «اترك بصمة» items and reactions, its «اسأل منار» questions, legacy password-reset rows, reports filed by or about the account, blocks in both directions, in-app notifications, Web Push subscriptions, FCM device tokens, crash reports linked to the account, the account's rate-limit rows (login/registration counters keyed by its email hash, its crash-report and duplicate-report counters, and its in-session current-password counters — global rate-limit rows are kept), and the stored bytes of the profile photo and footprint photos are all removed. Wrong current-password attempts are rate-limited server-side under a per-account key separate from sign-in and from account update: 5 failures within 15 minutes lock deletion for 15 minutes (30 on a repeat lock without a success between), checked before the password verification, with an Arabic message stating the wait. Shared admin content is untouched, and Mushaf bookmarks are device-only so the server does not delete them.",
     request: z.object({
       token: z.string().min(1).max(200),
       password: z.string().min(1).max(200),
@@ -2110,17 +3630,33 @@ export const Actions = {
     async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
       const fail = (error: string): { ok: boolean; error: string } => ({ ok: false, error });
       const db = ctx.db<typeof schema>();
-      const sess = await db.select().from(schema.sessions).where(eq(schema.sessions.token, args.token));
-      const s = sess[0];
+      const s = await liveSessionRow(ctx, args.token);
       if (!s) return fail("انتهت الجلسة، سجّل الدخول مرة أخرى");
       const rows = await db.select().from(schema.accounts).where(eq(schema.accounts.id, s.accountId));
       const row = rows[0];
       if (!row) return fail("الحساب غير موجود");
+      // قفل محاولات كلمة المرور الحالية للحذف (مفتاح لكل حساب منفصل عن
+      // الدخول والتحديث والاسترجاع) بيتفحص قبل التحقق الثقيل PBKDF2:
+      // جلسة مسروقة ما تقدرش تخمّن كلمة المرور لحد ما تحذف الحساب
+      await pruneRateLimits(db);
+      const rateKey = accountDeletePasswordRateKey(row.id);
+      const lock = await rateLockStatus(db, rateKey);
+      if (lock.locked) return fail(currentPasswordLockError("حذف الحساب", lock.retryAfterMs));
       const valid = await verifyAccountPassword(args.password, row.passwordHash);
-      if (!valid) return fail("كلمة المرور غير صحيحة، الحساب لم يُحذف");
+      if (!valid) {
+        const r = await recordRateFailure(db, rateKey);
+        return fail(`كلمة المرور غير صحيحة، الحساب لم يُحذف${currentPasswordFailureSuffix(r, "حذف الحساب")}`);
+      }
       const accountId = row.id;
       // بصمات المستخدم: تفاعلات الناس على بصماته الأول، ثم تفاعلاته هو، ثم البصمات نفسها
       const myFootprints = await db.select().from(schema.footprints).where(eq(schema.footprints.accountId, accountId));
+      // مفاتيح بايتات الصور بتتجمع قبل حذف أي صف (المفتاح المحفوظ + المفتاح
+      // الثابت لكل حساب/بصمة، عشان أي بايتات يتيمة من رفع قديم تتنضف كمان)
+      const photoKeys = [
+        row.photoBlobKey,
+        `account-photos/${accountId}`,
+        ...myFootprints.flatMap((f) => [f.photoBlobKey, `footprint-photos/${f.id}`]),
+      ];
       for (const f of myFootprints) {
         await db.delete(schema.footprintReactions).where(eq(schema.footprintReactions.itemId, f.id));
       }
@@ -2139,8 +3675,16 @@ export const Actions = {
       await db.delete(schema.appNotifications).where(eq(schema.appNotifications.accountId, accountId));
       await db.delete(schema.pushSubscriptions).where(eq(schema.pushSubscriptions.accountId, accountId));
       await db.delete(schema.fcmTokens).where(eq(schema.fcmTokens.accountId, accountId));
+      // تقارير أعطال الحساب بتتمسح معاه: مفيش سبب تشخيصي موثق للاحتفاظ
+      // بيها بعد حذف صاحبها، و«كل بياناته» لازم تبقى صادقة
+      await db.delete(schema.crashReports).where(eq(schema.crashReports.accountId, accountId));
+      // صفوف حدود الحساب (دخول/إنشاء ببصمة بريده، أعطال وتكرارها،
+      // محاولات كلمة المرور الحالية ومنها قفل الحذف نفسه): لا قفل ولا
+      // بصمة بريد بتفضل بعده، والصفوف العامة مش بتاعته وبتفضل
+      await deleteAccountRateLimits(db, accountId, row.email);
       await db.delete(schema.sessions).where(eq(schema.sessions.accountId, accountId));
       await db.delete(schema.accounts).where(eq(schema.accounts.id, accountId));
+      await deletePhotoBlobs(ctx, photoKeys);
       ctx.invalidateQueries();
       return { ok: true, error: "" };
     },
@@ -2158,8 +3702,10 @@ export const Actions = {
     response: z.object({ ok: z.boolean(), error: z.string(), published: z.boolean() }),
     async handler(ctx, args): Promise<{ ok: boolean; error: string; published: boolean }> {
       const db = ctx.db<typeof schema>();
-      const accountId = await accountIdForToken(ctx, args.token);
-      if (accountId === schema.GUEST_ACCOUNT_ID) return { ok: false, error: "سجّل الدخول الأول عشان تسيب بصمتك", published: false };
+      const scope = await resolveAccountScope(ctx, args.token);
+      if (scope.deadToken) return { ok: false, error: SESSION_EXPIRED_ERROR, published: false };
+      const accountId = scope.accountId;
+      if (!isRegisteredAccountId(accountId)) return { ok: false, error: "سجّل الدخول الأول عشان تسيب بصمتك", published: false };
       const susp = await suspendedErrorForToken(ctx, args.token);
       if (susp) return { ok: false, error: susp, published: false };
       // مفتاح «نشر البصمات من غير موافقة الأدمن» من محتوى الإدارة: لو مفعّل،
@@ -2197,8 +3743,8 @@ export const Actions = {
   }),
 
   getFootprints: defineAction({
-    description: "Returns the «اترك بصمة» public feed (admin-approved items only, newest first, with author name/photo, reaction counts, and whether the caller reacted) plus the caller's own items in every status for their «بصمتي» page.",
-    request: z.object({ token: z.string().max(200).default("") }),
+    description: "Returns one page (fixed 100, pass offset for the next public page and mineOffset for the next «بصمتي» page; both default to 0) of the «اترك بصمة» public feed (admin-approved items only, newest first by createdAt then id, with author name/photo, reaction counts, and whether the caller reacted) plus one page of the caller's own items in every status for their «بصمتي» page. Additive pagination fields: total/hasMore/nextOffset/pageSize/offset for the public feed and mineTotal/mineHasMore/mineNextOffset/mineOffset/minePageSize plus minePendingTotal (all of the caller's pending items, for the «قيد المراجعة» counter) for «بصمتي» — use total for the counter and nextOffset/mineNextOffset for the next fetch; existing fields are unchanged and older clients get the first page as before.",
+    request: z.object({ token: z.string().max(200).default(""), offset: z.number().int().min(0).max(1000000).default(0), mineOffset: z.number().int().min(0).max(1000000).default(0) }),
     response: z.object({
       items: z.array(z.object({
         id: z.number(),
@@ -2224,6 +3770,9 @@ export const Actions = {
         reactions: z.number(),
         createdAt: z.string(),
       })),
+      ...publicPageFields,
+      ...minePageFields,
+      minePendingTotal: z.number(),
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -2244,11 +3793,11 @@ export const Actions = {
       // الحظر والإيقاف: اللي حظرته ما تشوفش بصماته، والموقوف محتواه مخفي عن الناس طول إيقافه
       const myBlocked = await blockedIdsFor(db, myId);
       const suspendedIds = await suspendedAccountIds(db);
-      const approved = all
+      const approved = newestFirst(all
         .filter((f) => f.status === "approved")
-        .filter((f) => f.accountId === myId || (!myBlocked.has(f.accountId) && !suspendedIds.has(f.accountId)))
-        .reverse();
-      const items = await Promise.all(approved.slice(0, 100).map(async (f) => {
+        .filter((f) => f.accountId === myId || (!myBlocked.has(f.accountId) && !suspendedIds.has(f.accountId))));
+      const { page: approvedPage, ...pageMeta } = publicPage(approved, args.offset);
+      const items = await Promise.all(approvedPage.map(async (f) => {
         const acc = accountsById.get(f.accountId);
         return {
           id: f.id,
@@ -2265,10 +3814,9 @@ export const Actions = {
           createdAt: f.createdAt.toISOString(),
         };
       }));
-      const mine = myId === schema.GUEST_ACCOUNT_ID ? [] : await Promise.all(all
-        .filter((f) => f.accountId === myId)
-        .reverse()
-        .slice(0, 100)
+      const mineAll = !isRegisteredAccountId(myId) ? [] : newestFirst(all.filter((f) => f.accountId === myId));
+      const { page: minePage, total: mineTotal, hasMore: mineHasMore, nextOffset: mineNextOffset } = publicPage(mineAll, args.mineOffset);
+      const mine = await Promise.all(minePage
         .map(async (f) => ({
           id: f.id,
           kind: f.kind,
@@ -2279,7 +3827,7 @@ export const Actions = {
           reactions: counts.get(f.id) ?? 0,
           createdAt: f.createdAt.toISOString(),
         })));
-      return { items, mine };
+      return { items, mine, ...pageMeta, mineTotal, mineHasMore, mineNextOffset, mineOffset: args.mineOffset, minePageSize: PUBLIC_PAGE_SIZE, minePendingTotal: mineAll.filter((f) => f.status === "pending").length };
     },
   }),
 
@@ -2292,13 +3840,23 @@ export const Actions = {
     response: z.object({ ok: z.boolean(), error: z.string(), reacted: z.boolean(), count: z.number() }),
     async handler(ctx, args): Promise<{ ok: boolean; error: string; reacted: boolean; count: number }> {
       const db = ctx.db<typeof schema>();
-      const accountId = await accountIdForToken(ctx, args.token);
-      if (accountId === schema.GUEST_ACCOUNT_ID) return { ok: false, error: "سجّل الدخول الأول عشان تتفاعل", reacted: false, count: 0 };
+      const accountScope = await resolveAccountScope(ctx, args.token);
+      if (accountScope.deadToken) return { ok: false, error: SESSION_EXPIRED_ERROR, reacted: false, count: 0 };
+      const accountId = accountScope.accountId;
+      if (!isRegisteredAccountId(accountId)) return { ok: false, error: "سجّل الدخول الأول عشان تتفاعل", reacted: false, count: 0 };
       const susp = await suspendedErrorForToken(ctx, args.token);
       if (susp) return { ok: false, error: susp, reacted: false, count: 0 };
       const items = await db.select().from(schema.footprints).where(eq(schema.footprints.id, args.itemId));
       const item = items[0];
       if (!item || item.status !== "approved") return { ok: false, error: "البصمة دي مش موجودة", reacted: false, count: 0 };
+      // بصمة المؤلف الموقوف مخفية عن غيره في القائمة العامة، فالتفاعل معاها
+      // بمعرّفها مرفوض بنفس رد البصمة غير الموجودة حرفيًا (رسالة وعددًا) عشان
+      // وجودها وعدد تفاعلاتها ما يتسربوش. صاحبها نفسه مستثنى من الفحص ده
+      // (وإيقافه هو أصلًا بيمنعه من التفاعل فوق)، وبذور الإدارة بلا مؤلف
+      // حسابي فبتفضل قابلة للتفاعل.
+      if (item.accountId !== accountId && (await isAuthorSuspended(db, item.accountId))) {
+        return { ok: false, error: "البصمة دي مش موجودة", reacted: false, count: 0 };
+      }
       if (await hasBlockBetween(db, accountId, item.accountId)) return { ok: false, error: "مش متاح التفاعل مع البصمة دي", reacted: false, count: 0 };
       const scope = and(
         eq(schema.footprintReactions.itemId, args.itemId),
@@ -2320,8 +3878,8 @@ export const Actions = {
   }),
 
   getFootprintsForReview: defineAction({
-    description: "Returns every «اترك بصمة» item for the admin review queue: pending items first, then approved, then rejected, each with its author's name and photo. Admin-only: requires a valid admin session token.",
-    request: z.object({ adminToken: z.string().max(200).default("") }),
+    description: "Returns one page (fixed 200 items, pass offset for the next page; offset defaults to 0) of the «اترك بصمة» admin review queue: pending items first, then approved, then rejected, newest first within each status (id descending as the stable tie-break), each with its author's name and photo. The response adds total (all items), pendingTotal (status pending), hasMore, nextOffset, offset, and pageSize. Admin-only: requires a valid admin session token.",
+    request: z.object({ adminToken: z.string().max(200).default(""), offset: z.number().int().min(0).max(1000000).default(0) }),
     response: z.object({
       items: z.array(z.object({
         id: z.number(),
@@ -2335,6 +3893,7 @@ export const Actions = {
         reactions: z.number(),
         createdAt: z.string(),
       })),
+      ...reviewPageFields,
     }),
     async handler(ctx, args) {
       await requireAdmin(ctx, args.adminToken);
@@ -2350,7 +3909,8 @@ export const Actions = {
       }
       const rank = (s: string) => (s === "pending" ? 0 : s === "approved" ? 1 : 2);
       const sorted = [...all].sort((a, b) => rank(a.status) - rank(b.status) || b.id - a.id);
-      const items = await Promise.all(sorted.slice(0, 200).map(async (f) => {
+      const { page, ...meta } = reviewPage(sorted, args.offset, (f) => f.status === "pending");
+      const items = await Promise.all(page.map(async (f) => {
         const acc = accountsById.get(f.accountId);
         return {
           id: f.id,
@@ -2365,7 +3925,7 @@ export const Actions = {
           createdAt: f.createdAt.toISOString(),
         };
       }));
-      return { items };
+      return { items, ...meta };
     },
   }),
 
@@ -2378,8 +3938,10 @@ export const Actions = {
     response: z.object({ ok: z.boolean(), error: z.string() }),
     async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
       const db = ctx.db<typeof schema>();
-      const accountId = await accountIdForToken(ctx, args.token);
-      if (accountId === schema.GUEST_ACCOUNT_ID) return { ok: false, error: "سجّل الدخول الأول عشان تبعت سؤالك لمنار" };
+      const scope = await resolveAccountScope(ctx, args.token);
+      if (scope.deadToken) return { ok: false, error: SESSION_EXPIRED_ERROR };
+      const accountId = scope.accountId;
+      if (!isRegisteredAccountId(accountId)) return { ok: false, error: "سجّل الدخول الأول عشان تبعت سؤالك لمنار" };
       const susp = await suspendedErrorForToken(ctx, args.token);
       if (susp) return { ok: false, error: susp };
       await db.insert(schema.manarQuestions).values({ accountId, question: args.question, status: "pending" });
@@ -2389,8 +3951,8 @@ export const Actions = {
   }),
 
   getManarQuestions: defineAction({
-    description: "Returns «اسأل منار» data: the public feed of admin-published answered questions (newest first, with asker name/photo) plus the caller's own questions in every status with the admin's answers.",
-    request: z.object({ token: z.string().max(200).default("") }),
+    description: "Returns one page (fixed 100, pass offset for the next public page and mineOffset for the next «أسئلتي» page; both default to 0) of «اسأل منار» data: the public feed of admin-published answered questions (newest first by createdAt then id, with asker name/photo) plus one page of the caller's own questions in every status with the admin's answers. Additive pagination fields: total/hasMore/nextOffset/pageSize/offset for the public feed and mineTotal/mineHasMore/mineNextOffset/mineOffset/minePageSize for «أسئلتي» — use total for the counter and nextOffset/mineNextOffset for the next fetch; existing fields are unchanged and older clients get the first page as before.",
+    request: z.object({ token: z.string().max(200).default(""), offset: z.number().int().min(0).max(1000000).default(0), mineOffset: z.number().int().min(0).max(1000000).default(0) }),
     response: z.object({
       items: z.array(z.object({
         id: z.number(),
@@ -2411,6 +3973,8 @@ export const Actions = {
         createdAt: z.string(),
         updatedAt: z.string(),
       })),
+      ...publicPageFields,
+      ...minePageFields,
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
@@ -2423,11 +3987,11 @@ export const Actions = {
       }
       const myBlockedQ = await blockedIdsFor(db, myId);
       const suspendedIdsQ = await suspendedAccountIds(db);
-      const published = all
+      const published = newestFirst(all
         .filter((q) => q.status === "answered" && q.published === 1)
-        .filter((q) => q.accountId === myId || (!myBlockedQ.has(q.accountId) && !suspendedIdsQ.has(q.accountId)))
-        .reverse();
-      const items = await Promise.all(published.slice(0, 100).map(async (q) => {
+        .filter((q) => q.accountId === myId || (!myBlockedQ.has(q.accountId) && !suspendedIdsQ.has(q.accountId))));
+      const { page: publishedPage, ...pageMeta } = publicPage(published, args.offset);
+      const items = await Promise.all(publishedPage.map(async (q) => {
         const acc = accountsById.get(q.accountId);
         return {
           id: q.id,
@@ -2440,10 +4004,9 @@ export const Actions = {
           createdAt: q.createdAt.toISOString(),
         };
       }));
-      const mine = myId === schema.GUEST_ACCOUNT_ID ? [] : all
-        .filter((q) => q.accountId === myId)
-        .reverse()
-        .slice(0, 100)
+      const mineAll = !isRegisteredAccountId(myId) ? [] : newestFirst(all.filter((q) => q.accountId === myId));
+      const { page: minePage, total: mineTotal, hasMore: mineHasMore, nextOffset: mineNextOffset } = publicPage(mineAll, args.mineOffset);
+      const mine = minePage
         .map((q) => ({
           id: q.id,
           question: q.question,
@@ -2453,13 +4016,13 @@ export const Actions = {
           createdAt: q.createdAt.toISOString(),
           updatedAt: q.updatedAt.toISOString(),
         }));
-      return { items, mine };
+      return { items, mine, ...pageMeta, mineTotal, mineHasMore, mineNextOffset, mineOffset: args.mineOffset, minePageSize: PUBLIC_PAGE_SIZE };
     },
   }),
 
   getManarQuestionsForReview: defineAction({
-    description: "Returns every «اسأل منار» question for the admin review queue in the «أسئلة منار» admin folder: pending first, then answered, then rejected, each with its asker's name and photo. Admin-only: requires a valid admin session token.",
-    request: z.object({ adminToken: z.string().max(200).default("") }),
+    description: "Returns one page (fixed 200 items, pass offset for the next page; offset defaults to 0) of the «اسأل منار» admin review queue in the «أسئلة منار» admin folder: unanswered questions first (pending, then in_progress), then answered, then rejected, newest first within each status (id descending as the stable tie-break), each with its asker's name and photo. The response adds total (all questions), pendingTotal (unanswered: status pending or in_progress), hasMore, nextOffset, offset, and pageSize. Admin-only: requires a valid admin session token.",
+    request: z.object({ adminToken: z.string().max(200).default(""), offset: z.number().int().min(0).max(1000000).default(0) }),
     response: z.object({
       items: z.array(z.object({
         id: z.number(),
@@ -2471,6 +4034,7 @@ export const Actions = {
         authorPhotoUrl: z.string(),
         createdAt: z.string(),
       })),
+      ...reviewPageFields,
     }),
     async handler(ctx, args) {
       await requireAdmin(ctx, args.adminToken);
@@ -2481,9 +4045,12 @@ export const Actions = {
         const accs = await db.select().from(schema.accounts);
         for (const a of accs) accountsById.set(a.id, a);
       }
-      const rank = (s: string) => (s === "pending" ? 0 : s === "answered" ? 1 : 2);
+      // بلا رد = pending أو in_progress (قيد الرد)؛ دول الأول، وبعدهم answered
+      // (منشور أو رد خاص) ثم rejected. pendingTotal بيعدّ بلا رد بس.
+      const rank = (s: string) => (s === "pending" ? 0 : s === "in_progress" ? 1 : s === "answered" ? 2 : 3);
       const sorted = [...all].sort((a, b) => rank(a.status) - rank(b.status) || b.id - a.id);
-      const items = await Promise.all(sorted.slice(0, 200).map(async (q) => {
+      const { page, ...meta } = reviewPage(sorted, args.offset, (q) => q.status === "pending" || q.status === "in_progress");
+      const items = await Promise.all(page.map(async (q) => {
         const acc = accountsById.get(q.accountId);
         return {
           id: q.id,
@@ -2496,7 +4063,7 @@ export const Actions = {
           createdAt: q.createdAt.toISOString(),
         };
       }));
-      return { items };
+      return { items, ...meta };
     },
   }),
 
@@ -2561,7 +4128,7 @@ export const Actions = {
   }),
 
   moderateFootprint: defineAction({
-    description: "Approves, rejects, or deletes a «اترك بصمة» item from the admin review queue; only approved items ever appear in the public feed. Admin-only: requires a valid admin session token.",
+    description: "Approves, rejects, or deletes a «اترك بصمة» item from the admin review queue; only approved items ever appear in the public feed. Deleting or rejecting an item also deletes its attached photo bytes from blob storage and clears the photo key (so a later re-approval publishes it without the photo). Admin-only: requires a valid admin session token.",
     request: z.object({
       adminToken: z.string().max(200).default(""),
       itemId: z.number().int().min(1),
@@ -2573,14 +4140,25 @@ export const Actions = {
       const db = ctx.db<typeof schema>();
       const targetRows = await db.select().from(schema.footprints).where(eq(schema.footprints.id, args.itemId));
       const target = targetRows[0];
+      // مفاتيح بايتات صورة البصمة بتتجمع قبل حذف الصف أو تغيير حالته
+      const photoKeys = [target?.photoBlobKey, `footprint-photos/${args.itemId}`];
       if (args.decision === "delete") {
         await db.delete(schema.footprintReactions).where(eq(schema.footprintReactions.itemId, args.itemId));
         await db.delete(schema.footprints).where(eq(schema.footprints.id, args.itemId));
+        await deletePhotoBlobs(ctx, photoKeys);
       } else {
         await db
           .update(schema.footprints)
-          .set({ status: args.decision, updatedAt: new Date() })
+          .set({
+            status: args.decision,
+            // الرفض بيمسح صورة البصمة بايتات ومفتاحًا: البصمة المرفوضة بتفضل
+            // باينة لصاحبها بحالتها في «بصمتي» من غير الصورة، ولو اتقبلت بعد
+            // كده بتتنشر من غيرها
+            ...(args.decision === "rejected" ? { photoBlobKey: null } : {}),
+            updatedAt: new Date(),
+          })
           .where(eq(schema.footprints.id, args.itemId));
+        if (args.decision === "rejected") await deletePhotoBlobs(ctx, photoKeys);
         // إشعار جوه التطبيق لصاحب البصمة بنتيجة المراجعة (قبول أو رفض)
         if (target && target.status !== args.decision) {
           const snippet = target.body.length > 80 ? `${target.body.slice(0, 80)}…` : target.body;
@@ -2623,29 +4201,35 @@ export const Actions = {
     response: z.object({ ok: z.boolean(), error: z.string() }),
     async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
       const db = ctx.db<typeof schema>();
-      const reporterId = await accountIdForToken(ctx, args.token);
-      if (reporterId === schema.GUEST_ACCOUNT_ID) return { ok: false, error: "سجّل الدخول الأول عشان تبلّغ" };
+      const scope = await resolveAccountScope(ctx, args.token);
+      if (scope.deadToken) return { ok: false, error: SESSION_EXPIRED_ERROR };
+      const reporterId = scope.accountId;
+      if (!isRegisteredAccountId(reporterId)) return { ok: false, error: "سجّل الدخول الأول عشان تبلّغ" };
+      // البلاغ عن المحتوى العام فعلًا بس: بصمة approved مؤلفها مش موقوف (أو
+      // بذرة إدارة بلا مؤلف حسابي)، أو سؤال منار answered ومنشور مؤلفه مش
+      // موقوف. غير العام (معلّق/خاص/مرفوض/مؤلفه موقوف) بياخد نفس رد غير
+      // الموجود حرفيًا، وفحص العمومية قبل فحص «محتواك» عشان وجود محتوى غير
+      // عام ما يتسربش بمعرّفه لا لصاحبه ولا لغيره؛ «محتواك» للمحتوى العام بس.
       let targetAccountId = 0;
-      let snippetOk = false;
       if (args.targetType === "footprint") {
         const rows = await db.select().from(schema.footprints).where(eq(schema.footprints.id, args.targetId));
         const row = rows[0];
-        if (!row) return { ok: false, error: "المحتوى ده مش موجود" };
+        if (!row || row.status !== "approved" || (await isAuthorSuspended(db, row.accountId))) {
+          return { ok: false, error: "المحتوى ده مش موجود" };
+        }
         targetAccountId = row.accountId;
-        snippetOk = true;
       } else if (args.targetType === "manar") {
         const rows = await db.select().from(schema.manarQuestions).where(eq(schema.manarQuestions.id, args.targetId));
         const row = rows[0];
-        if (!row) return { ok: false, error: "المحتوى ده مش موجود" };
+        if (!row || row.status !== "answered" || row.published !== 1 || (await isAuthorSuspended(db, row.accountId))) {
+          return { ok: false, error: "المحتوى ده مش موجود" };
+        }
         targetAccountId = row.accountId;
-        snippetOk = true;
       } else {
         const row = await accountRowById(db, args.targetId);
         if (!row) return { ok: false, error: "الحساب ده مش موجود" };
         targetAccountId = row.id;
-        snippetOk = true;
       }
-      if (!snippetOk || !targetAccountId) return { ok: false, error: "تعذّر إرسال البلاغ" };
       if (targetAccountId === reporterId) return { ok: false, error: "مش هينفع تبلّغ عن محتواك انت" };
       // بلاغ مكرر لسه قيد المراجعة من نفس الشخص عن نفس العنصر: ما يتسجلش تاني
       const existing = await db.select().from(schema.reports);
@@ -2668,13 +4252,15 @@ export const Actions = {
   }),
 
   blockUser: defineAction({
-    description: "Blocks another account for the signed-in caller: the blocked account's footprints, published Manar Q&As, and leaderboard entry disappear for the caller, and neither side can react to the other's footprints.",
+    description: "Blocks another account for the signed-in caller: the blocked account's footprints, published Manar Q&As, and entries in both leaderboards («فليتنافس المتنافسون» and «مسابقات دينية») disappear for the caller, and neither side can react to the other's footprints.",
     request: z.object({ token: z.string().min(1).max(200), targetAccountId: z.number().int().min(1) }),
     response: z.object({ ok: z.boolean(), error: z.string() }),
     async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
       const db = ctx.db<typeof schema>();
-      const myId = await accountIdForToken(ctx, args.token);
-      if (myId === schema.GUEST_ACCOUNT_ID) return { ok: false, error: "سجّل الدخول الأول عشان تحظر" };
+      const scope = await resolveAccountScope(ctx, args.token);
+      if (scope.deadToken) return { ok: false, error: SESSION_EXPIRED_ERROR };
+      const myId = scope.accountId;
+      if (!isRegisteredAccountId(myId)) return { ok: false, error: "سجّل الدخول الأول عشان تحظر" };
       if (args.targetAccountId === myId) return { ok: false, error: "مش هينفع تحظر نفسك" };
       const target = await accountRowById(db, args.targetAccountId);
       if (!target) return { ok: false, error: "الحساب ده مش موجود" };
@@ -2696,8 +4282,10 @@ export const Actions = {
     response: z.object({ ok: z.boolean(), error: z.string() }),
     async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
       const db = ctx.db<typeof schema>();
-      const myId = await accountIdForToken(ctx, args.token);
-      if (myId === schema.GUEST_ACCOUNT_ID) return { ok: false, error: "سجّل الدخول الأول" };
+      const scope = await resolveAccountScope(ctx, args.token);
+      if (scope.deadToken) return { ok: false, error: SESSION_EXPIRED_ERROR };
+      const myId = scope.accountId;
+      if (!isRegisteredAccountId(myId)) return { ok: false, error: "سجّل الدخول الأول" };
       await db
         .delete(schema.blocks)
         .where(and(eq(schema.blocks.blockerAccountId, myId), eq(schema.blocks.blockedAccountId, args.targetAccountId)));
@@ -2715,7 +4303,7 @@ export const Actions = {
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const myId = await accountIdForToken(ctx, args.token);
-      if (myId === schema.GUEST_ACCOUNT_ID) return { blocked: [] };
+      if (!isRegisteredAccountId(myId)) return { blocked: [] };
       const rows = await db.select().from(schema.blocks).where(eq(schema.blocks.blockerAccountId, myId));
       const blocked = await Promise.all(rows.map(async (r) => {
         const acc = await accountRowById(db, r.blockedAccountId);
@@ -2730,8 +4318,8 @@ export const Actions = {
   }),
 
   getNotifications: defineAction({
-    description: "Returns the signed-in account's in-app notifications (newest first) and the unread count: footprint approval/rejection, Manar answers, and account suspension changes.",
-    request: z.object({ token: z.string().max(200).default("") }),
+    description: "Returns one page (fixed 100, pass offset for the next page; defaults to 0) of the signed-in account's in-app notifications (newest first by createdAt then id) and the total unread count: footprint approval/rejection, Manar answers, and account suspension changes. Additive pagination fields total/hasMore/nextOffset/pageSize/offset — use total for the counter and nextOffset for the next fetch; existing fields are unchanged and older clients get the first page as before.",
+    request: z.object({ token: z.string().max(200).default(""), offset: z.number().int().min(0).max(1000000).default(0) }),
     response: z.object({
       notifications: z.array(z.object({
         id: z.number(),
@@ -2744,13 +4332,16 @@ export const Actions = {
         createdAt: z.string(),
       })),
       unread: z.number(),
+      ...publicPageFields,
     }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
       const myId = await accountIdForToken(ctx, args.token);
-      if (myId === schema.GUEST_ACCOUNT_ID) return { notifications: [], unread: 0 };
+      if (!isRegisteredAccountId(myId)) {
+        return { notifications: [], unread: 0, total: 0, hasMore: false, nextOffset: args.offset, pageSize: PUBLIC_PAGE_SIZE, offset: args.offset };
+      }
       const rows = await db.select().from(schema.appNotifications).where(eq(schema.appNotifications.accountId, myId));
-      const sorted = [...rows].sort((a, b) => b.id - a.id).slice(0, 100);
+      const { page: sorted, ...pageMeta } = publicPage(newestFirst(rows), args.offset);
       return {
         notifications: sorted.map((n) => ({
           id: n.id,
@@ -2763,6 +4354,7 @@ export const Actions = {
           createdAt: n.createdAt.toISOString(),
         })),
         unread: rows.filter((n) => n.isRead === 0).length,
+        ...pageMeta,
       };
     },
   }),
@@ -2773,8 +4365,8 @@ export const Actions = {
     response: okResponse,
     async handler(ctx, args): Promise<{ ok: true }> {
       const db = ctx.db<typeof schema>();
-      const myId = await accountIdForToken(ctx, args.token);
-      if (myId !== schema.GUEST_ACCOUNT_ID) {
+      const myId = await writeAccountId(ctx, args.token);
+      if (isRegisteredAccountId(myId)) {
         if (args.notificationId > 0) {
           await db
             .update(schema.appNotifications)
@@ -2793,8 +4385,8 @@ export const Actions = {
   }),
 
   getReportsForReview: defineAction({
-    description: "Admin-only: returns every user report for the «الإبلاغات والأمان» review queue — pending first — with reporter and reported-author names/photos, the reported content snippet, reason, and status. Requires a valid admin session.",
-    request: z.object({ adminToken: z.string().max(200).default("") }),
+    description: "Admin-only: returns one page (fixed 200 items, pass offset for the next page; offset defaults to 0) of the «الإبلاغات والأمان» user-report review queue — pending first, then reviewed, then dismissed, newest first within each status (id descending as the stable tie-break) — with reporter and reported-author names/photos, the reported content snippet, reason, and status. The response adds total (all reports), pendingTotal (open: status pending), hasMore, nextOffset, offset, and pageSize. Requires a valid admin session.",
+    request: z.object({ adminToken: z.string().max(200).default(""), offset: z.number().int().min(0).max(1000000).default(0) }),
     response: z.object({
       items: z.array(z.object({
         id: z.number(),
@@ -2811,6 +4403,7 @@ export const Actions = {
         targetPhotoUrl: z.string(),
         createdAt: z.string(),
       })),
+      ...reviewPageFields,
     }),
     async handler(ctx, args) {
       await requireAdmin(ctx, args.adminToken);
@@ -2824,7 +4417,8 @@ export const Actions = {
       const mqById = new Map(mqs.map((q) => [q.id, q]));
       const rank = (s: string) => (s === "pending" ? 0 : s === "reviewed" ? 1 : 2);
       const sorted = [...all].sort((a, b) => rank(a.status) - rank(b.status) || b.id - a.id);
-      const items = await Promise.all(sorted.slice(0, 200).map(async (r) => {
+      const { page, ...meta } = reviewPage(sorted, args.offset, (r) => r.status === "pending");
+      const items = await Promise.all(page.map(async (r) => {
         const reporter = byId.get(r.reporterAccountId);
         const targetAcc = byId.get(r.targetAccountId);
         let snippet = "";
@@ -2847,7 +4441,7 @@ export const Actions = {
           createdAt: r.createdAt.toISOString(),
         };
       }));
-      return { items };
+      return { items, ...meta };
     },
   }),
 
@@ -2872,7 +4466,7 @@ export const Actions = {
   }),
 
   suspendAccount: defineAction({
-    description: "Admin-only: suspends a user account for a number of days (0 = permanent) with a reason. A suspended account cannot sign in anew or post/react/ask, its public footprints and published Manar Q&As are hidden from everyone, and it leaves the leaderboard, until the suspension ends or the admin lifts it. The user gets an in-app notification. Requires a valid admin session.",
+    description: "Admin-only: suspends a user account for a number of days (0 = permanent) with a reason. A suspended account cannot sign in anew or post/react/ask, its public footprints and published Manar Q&As are hidden from everyone, and it leaves both leaderboards («فليتنافس المتنافسون» and «مسابقات دينية»), until the suspension ends or the admin lifts it. The user gets an in-app notification. Requires a valid admin session.",
     request: z.object({
       adminToken: z.string().max(200).default(""),
       accountId: z.number().int().min(1),
@@ -2964,7 +4558,7 @@ export const Actions = {
     },
   }),
   reportCrash: defineAction({
-    description: "Public: stores an automatic crash/error report sent by the app itself when it hits an unexpected error, so the owner sees failures in the admin «تقارير الأعطال» folder with the app version and device — without the user reporting anything. Linked to the signed-in account when a session token is given, otherwise to the guest scope.",
+    description: "Public: stores an automatic crash/error report sent by the app itself when it hits an unexpected error, so the owner sees failures in the admin «تقارير الأعطال» folder with the app version and device — without the user reporting anything. Linked to the signed-in account when a valid session token is given, stored under the anonymous 0 bucket for guests (empty or guest-<uuid> token — crash reports are diagnostic and are never tied to a guest scope), and dropped when the session token is dead. Rate-limited server-side (no client IP is available in the action context): at most 20 reports per hour per account/guest scope and 300 per hour globally, and an identical report from the same scope within 10 minutes is stored once (quotas are checked before the duplicate marker is consumed, so a quota-rejected report is never later refused as a duplicate of a report that was not stored); excess reports return ok:false with an Arabic error stating the wait.",
     request: z.object({
       token: z.string().max(200).default(""),
       message: z.string().trim().min(1).max(1000),
@@ -2972,19 +4566,69 @@ export const Actions = {
       appVersion: z.string().trim().max(30).default(""),
       platform: z.string().trim().max(300).default(""),
     }),
-    response: z.object({ ok: z.boolean() }),
-    async handler(ctx, args): Promise<{ ok: boolean }> {
+    response: z.object({ ok: z.boolean(), error: z.string() }),
+    async handler(ctx, args): Promise<{ ok: boolean; error: string }> {
       const db = ctx.db<typeof schema>();
-      const accountId = await accountIdForToken(ctx, args.token);
-      await db.insert(schema.crashReports).values({
-        accountId,
-        message: args.message,
-        stack: args.stack,
-        appVersion: args.appVersion,
-        platform: args.platform,
+      const scope = await resolveAccountScope(ctx, args.token);
+      if (scope.deadToken) return { ok: false, error: SESSION_EXPIRED_ERROR };
+      const accountId = isRegisteredAccountId(scope.accountId) ? scope.accountId : schema.GUEST_ACCOUNT_ID;
+      await pruneRateLimits(db);
+      // مفتاح الحد لكل نطاق: حساب مسجل بمعرّفه، زائر بمعرّف نطاقه السالب
+      // المشتق من توكنه (التوكن الخام مش بيتحفظ)، وفارغ قديم بمفتاح مجهول
+      // واحد — زائد نافذة عامة سخية ضد فيضان من نطاقات متغيرة.
+      const scopeKey = scope.kind === "account" ? `crash:acct:${scope.accountId}`
+        : scope.kind === "guest" ? `crash:guest:${scope.accountId}` : "crash:anon";
+      const waitError = (retryAfterMs: number) => ({
+        ok: false,
+        error: `تقارير أعطال كتير في وقت قصير، التقرير ده ما اتحفظش — جرّب تاني بعد ${rateWaitLabel(retryAfterMs)}`,
       });
+      // نفس التقرير (رسالة + مكدس) من نفس النطاق خلال ١٠ دقايق بيتحفظ مرة
+      // واحدة: حلقة عطل متكررة ما تملاش الجدول بنسخ متطابقة.
+      const dupKey = `${scopeKey}:dup:${await rateKeyHash(`${args.message}\n${args.stack}`)}`;
+      // الترتيب: الحصص (النطاق والعالمية) ومنع التكرار بيتفحصوا الأول
+      // من غير أي استهلاك، فتقرير هيترفض بالحصة ما بيستهلكش مفتاح
+      // تكراره ويترفض بعد زمن الانتظار المعلن كمكرر وهو ما اتحفظش
+      // أصلًا. الاستهلاك بيحصل بس عند القبول، ولو سباق متزامن رفض
+      // جزءًا بعد استهلاك جزء قبله، المستهلك بيتحرر فلا حصة ولا مفتاح
+      // تكرار بيضيعوا على تقرير ما اتحفظش.
+      const scopePeek = await peekRateQuota(db, scopeKey, CRASH_PER_SCOPE_MAX_PER_HOUR, RATE_HOUR_MS);
+      if (!scopePeek.allowed) return waitError(scopePeek.retryAfterMs);
+      const globalPeek = await peekRateQuota(db, "crash:global", CRASH_GLOBAL_MAX_PER_HOUR, RATE_HOUR_MS);
+      if (!globalPeek.allowed) return waitError(globalPeek.retryAfterMs);
+      const dupPeek = await peekRateQuota(db, dupKey, 1, 10 * 60 * 1000);
+      if (!dupPeek.allowed) return waitError(dupPeek.retryAfterMs);
+      const consumed: { key: string; windowStartedAt: number }[] = [];
+      const releaseConsumed = async () => {
+        for (const c of consumed) await releaseRateQuota(db, c.key, c.windowStartedAt);
+      };
+      for (const [key, max, windowMs] of [
+        [scopeKey, CRASH_PER_SCOPE_MAX_PER_HOUR, RATE_HOUR_MS],
+        ["crash:global", CRASH_GLOBAL_MAX_PER_HOUR, RATE_HOUR_MS],
+        [dupKey, 1, 10 * 60 * 1000],
+      ] as const) {
+        const quota = await consumeRateQuota(db, key, max, windowMs);
+        if (!quota.allowed) {
+          await releaseConsumed();
+          return waitError(quota.retryAfterMs);
+        }
+        consumed.push({ key, windowStartedAt: quota.windowStartedAt });
+      }
+      try {
+        await db.insert(schema.crashReports).values({
+          accountId,
+          message: args.message,
+          stack: args.stack,
+          appVersion: args.appVersion,
+          platform: args.platform,
+        });
+      } catch (err) {
+        // الحفظ نفسه فشل: الاستهلاك بيتحرر فإعادة المحاولة ما تترفضش
+        // كمكرر ولا تتحسب على الحصة وهي ما اتحفظتش
+        await releaseConsumed();
+        throw err;
+      }
       ctx.invalidateQueries();
-      return { ok: true };
+      return { ok: true, error: "" };
     },
   }),
   listCrashReports: defineAction({
@@ -3037,7 +4681,7 @@ export const Actions = {
 
   // ---------- بندا قائمة التعديلات ١٣ و١٤ (١١ ديسمبر ٢٠٢٦): فحص الزائر والنسخة الاحتياطية للخادم ----------
   guestCheck: defineAction({
-    description: "Public guest-mode verification: exercises the exact guest scope (no session token) the app uses when opened without an account — guest favorites/preferences/progress readability, the shared admin content, the public «اترك بصمة» feed, the published «اسأل منار» feed, and a guest backup export — and returns a per-check pass/fail list with live counts, so the owner (or any visitor) can prove before publishing that every core section opens without an account and only publishing/interaction actions require one.",
+    description: "Public guest-mode verification: exercises a fresh per-device guest scope (a random guest-<uuid> probe token generated server-side for this check only, never the legacy shared scope and never any real visitor's data) — guest favorites/preferences/progress readability, the shared admin content, the public «اترك بصمة» feed, the published «اسأل منار» feed, and guest backup readiness (Mushaf bookmarks are device-only and are outside the guest synced progress and backup) — and returns a per-check pass/fail list with live counts (publicFootprints/publishedManar count only what a guest actually sees: approved/published content with suspended authors hidden, and each detail states the public read's 100-item page with total/nextOffset pagination), so the owner (or any visitor) can prove before publishing that every core section opens without an account and only publishing/interaction actions require one.",
     request: z.object({}),
     response: z.object({
       ok: z.boolean(),
@@ -3057,24 +4701,27 @@ export const Actions = {
     }> {
       const db = ctx.db<typeof schema>();
       const checks: { id: string; label: string; ok: boolean; detail: string }[] = [];
-      // ١) نطاق الضيف نفسه: المفضلة والإعدادات والتقدم بتتقرا من غير أي رمز جلسة
+      // ١) نطاق زائر جديد تمامًا: توكن فحص عشوائي بيتولّد هنا للفحص بس
+      // (مش توكن زائر حقيقي ولا النطاق المشترك القديم 0 المقفول)، ونطاقه
+      // لازم يرد فارغًا — كل زائر بياناته على جهازه وحده ومش بيقرأ غيره
       let guestFavorites = 0;
-      let guestHasPrefs = false;
-      let guestHasProgress = false;
+      let probeScopeId = 0;
       try {
-        const favs = await db.select().from(schema.favorites).where(eq(schema.favorites.accountId, schema.GUEST_ACCOUNT_ID));
+        probeScopeId = await guestScopeIdForToken(`guest-${crypto.randomUUID()}`);
+        const favs = await db.select().from(schema.favorites).where(eq(schema.favorites.accountId, probeScopeId));
         guestFavorites = favs.length;
-        const rows = await db.select().from(schema.userData).where(eq(schema.userData.accountId, schema.GUEST_ACCOUNT_ID));
-        guestHasPrefs = rows.some((r) => r.key === "prefs");
-        guestHasProgress = rows.some((r) => r.key === "progress");
+        const rows = await db.select().from(schema.userData).where(eq(schema.userData.accountId, probeScopeId));
+        const isolated = guestFavorites === 0 && rows.length === 0;
         checks.push({
           id: "guest-data",
           label: "بيانات الزائر (مفضلة وإعدادات وتقدم)",
-          ok: true,
-          detail: `نطاق الضيف بيرد من الخادم: ${guestFavorites} عنصر في مفضلته${guestHasPrefs || guestHasProgress ? "، وفيه إعدادات/تقدم محفوظ" : ""} — الأقسام الأساسية بتشتغل عليه من غير حساب`,
+          ok: isolated,
+          detail: isolated
+            ? "كل زائر ليه نطاقه المستقل بتوكن جهازه: نطاق جديد بيرد فارغًا من الخادم، والأقسام الأساسية بتشتغل عليه من غير حساب، وعلامات المصحف على الجهاز بس وخارج التقدم المزامَن"
+            : "نطاق زائر جديد رجع فيه بيانات — العزل بين الزوار مش سليم",
         });
       } catch {
-        checks.push({ id: "guest-data", label: "بيانات الزائر (مفضلة وإعدادات وتقدم)", ok: false, detail: "الخادم ما ردش على نطاق الضيف" });
+        checks.push({ id: "guest-data", label: "بيانات الزائر (مفضلة وإعدادات وتقدم)", ok: false, detail: "الخادم ما ردش على نطاق الزائر" });
       }
       // ٢) محتوى الإدارة المشترك بيتحمّل للزائر (هو اللي بيغذّي المحتوى اليومي)
       try {
@@ -3089,43 +4736,61 @@ export const Actions = {
       } catch {
         checks.push({ id: "admin-content", label: "المحتوى اليومي المشترك", ok: false, detail: "تعذّر تحميل المحتوى المشترك" });
       }
-      // ٣) البصمات المنشورة بتتقرا من غير حساب (النشر بس هو اللي بيحتاج حساب)
+      // ٣) البصمات المنشورة بتتقرا من غير حساب (النشر بس هو اللي بيحتاج حساب).
+      // العدّ بنفس منطق القراءة العامة للزائر حرفيًا (getFootprints بلا حساب):
+      // approved ومحتوى الموقوفين مخفي عنه (بذور الإدارة بحساب 0 ظاهرة لأنها
+      // مش موقوفة)، والقراءة بترجع دفعة 100 بـoffset مع total/nextOffset — فالنص بيقول الإجمالي الظاهر
+      // وعدد المعروض فعلًا من غير مبالغة، وpublicFootprints هو الإجمالي الظاهر.
       let publicFootprints = 0;
       try {
         const all = await db.select().from(schema.footprints);
-        publicFootprints = all.filter((f) => f.status === "approved").length;
+        const suspendedIds = await suspendedAccountIds(db);
+        publicFootprints = all.filter((f) => f.status === "approved" && !suspendedIds.has(f.accountId)).length;
+        const shownFootprints = Math.min(publicFootprints, 100);
         checks.push({
           id: "footprints-public",
           label: "قراءة «اترك بصمة» كزائر",
           ok: true,
-          detail: `${publicFootprints} بصمة منشورة بتظهر للزائر للقراءة — كتابة بصمة أو تفاعل بيطلب حساب بس`,
+          detail: publicFootprints > 100
+            ? `الزائر شايف أحدث ${shownFootprints} من أصل ${publicFootprints} بصمة منشورة ظاهرة له (محتوى الموقوفين مخفي عنه، والقراءة العامة دفعات 100 بـoffset وtotal/nextOffset فالباقي بيتجاب بالتصفح) — كتابة بصمة أو تفاعل بيطلب حساب بس`
+            : `${publicFootprints} بصمة منشورة ظاهرة للزائر للقراءة (محتوى الموقوفين مخفي عنه، والقراءة العامة دفعات 100 بـoffset وtotal/nextOffset) — كتابة بصمة أو تفاعل بيطلب حساب بس`,
         });
       } catch {
         checks.push({ id: "footprints-public", label: "قراءة «اترك بصمة» كزائر", ok: false, detail: "تعذّرت قراءة البصمات المنشورة" });
       }
-      // ٤) أسئلة منار المنشورة بتتقرا من غير حساب (السؤال بس هو اللي بيحتاج حساب)
+      // ٤) أسئلة منار المنشورة بتتقرا من غير حساب (السؤال بس هو اللي بيحتاج حساب).
+      // نفس منطق القراءة العامة للزائر (getManarQuestions بلا حساب):
+      // answered+published ومحتوى الموقوفين مخفي عنه، ودفعات 100 بـoffset —
+      // وpublishedManar هو الإجمالي الظاهر للزائر.
       let publishedManar = 0;
       try {
         const all = await db.select().from(schema.manarQuestions);
-        publishedManar = all.filter((q) => q.status === "answered" && q.published === 1).length;
+        const suspendedIds = await suspendedAccountIds(db);
+        publishedManar = all.filter((q) => q.status === "answered" && q.published === 1 && !suspendedIds.has(q.accountId)).length;
+        const shownManar = Math.min(publishedManar, 100);
         checks.push({
           id: "manar-public",
           label: "قراءة «اسأل منار» كزائر",
           ok: true,
-          detail: `${publishedManar} سؤال وجواب منشور بيظهر للزائر — إرسال سؤال جديد بيطلب حساب بس`,
+          detail: publishedManar > 100
+            ? `الزائر شايف أحدث ${shownManar} من أصل ${publishedManar} سؤال وجواب منشور ظاهر له (محتوى الموقوفين مخفي عنه، والقراءة العامة دفعات 100 بـoffset وtotal/nextOffset فالباقي بيتجاب بالتصفح) — إرسال سؤال جديد بيطلب حساب بس`
+            : `${publishedManar} سؤال وجواب منشور ظاهر للزائر (محتوى الموقوفين مخفي عنه، والقراءة العامة دفعات 100 بـoffset وtotal/nextOffset) — إرسال سؤال جديد بيطلب حساب بس`,
         });
       } catch {
         checks.push({ id: "manar-public", label: "قراءة «اسأل منار» كزائر", ok: false, detail: "تعذّرت قراءة الأسئلة المنشورة" });
       }
-      // ٥) النسخة الاحتياطية للزائر: نطاق الضيف قابل للتصدير (نفس فعل exportBackup بلا رمز)
+      // ٥) النسخة الاحتياطية للزائر: تصدير/استيراد نطاقه هو بتوكن جهازه
+      // (exportBackup/importBackup)، والفارغ القديم مرفوض — الفحص هنا
+      // بيأكد إن نطاق الفحص الجديد لسه فارغًا وقابلًا للتصدير كافتراضي
       try {
-        const rows = await db.select().from(schema.userData).where(eq(schema.userData.accountId, schema.GUEST_ACCOUNT_ID));
-        const hasAny = rows.length > 0 || guestFavorites > 0;
+        const rows = probeScopeId
+          ? await db.select().from(schema.userData).where(eq(schema.userData.accountId, probeScopeId))
+          : [];
         checks.push({
           id: "guest-backup",
           label: "النسخة الاحتياطية للزائر",
-          ok: true,
-          detail: hasAny ? "بيانات الزائر الحالية قابلة للتصدير والاستيراد من كارت النسخة الاحتياطية في صفحة الحساب" : "الزائر لسه ما عندوش بيانات — الكارت جاهز وأول تصدير هيشمل مفضلته وتقدمه وإعداداته",
+          ok: rows.length === 0 && guestFavorites === 0,
+          detail: "بيانات كل زائر قابلة للتصدير والاستيراد من كارت النسخة الاحتياطية بتوكن جهازه وحده — وعلامات المصحف على الجهاز بس ومش داخلة النسخة",
         });
       } catch {
         checks.push({ id: "guest-backup", label: "النسخة الاحتياطية للزائر", ok: false, detail: "تعذّر فحص نسخة الزائر الاحتياطية" });
@@ -3142,7 +4807,7 @@ export const Actions = {
   }),
 
   getServerBackupStatus: defineAction({
-    description: "Admin-only: returns the server-backup status for the Publishing Center card — when the last full server backup was exported from inside the app (stored in the shared server_backup_meta record), how many days ago that was, whether a new one is due (never done or older than 7 days), and live row counts for every table the backup covers. No secret is ever returned.",
+    description: "Admin-only: returns the server-archive status for the Publishing Center card — when the last server data archive (a reference file for download outside the server, with no in-app restore from it) was exported from inside the app (stored in the shared server_backup_meta record), how many days ago that was, whether a new one is due (never done or older than 7 days), and live row counts of registered accounts' data (accounts, their favorites, footprints, Manar questions, both leaderboards including the «مسابقات دينية» quiz leaderboard, and crash reports; guest scopes are never counted as accounts and their data is not in the archive). The archive itself never contains Mushaf bookmarks (device-only), photo bytes, or any secret, and no secret is ever returned here.",
     request: z.object({ adminToken: z.string().min(1).max(200) }),
     response: z.object({
       lastExportAt: z.string(),
@@ -3154,6 +4819,7 @@ export const Actions = {
         footprints: z.number(),
         manarQuestions: z.number(),
         leaderboard: z.number(),
+        quizLeaderboard: z.number(),
         crashReports: z.number(),
       }),
     }),
@@ -3171,12 +4837,13 @@ export const Actions = {
         }
       } catch { /* مفيش نسخة سابقة */ }
       const daysSince = lastExportAt ? Math.floor((Date.now() - new Date(lastExportAt).getTime()) / 86400000) : -1;
-      const [accounts, favorites, footprints, manarQuestions, leaderboard, crashReports] = await Promise.all([
+      const [accounts, favorites, footprints, manarQuestions, leaderboard, quizLeaderboard, crashReports] = await Promise.all([
         db.select().from(schema.accounts),
         db.select().from(schema.favorites),
         db.select().from(schema.footprints),
         db.select().from(schema.manarQuestions),
         db.select().from(schema.leaderboard),
+        db.select().from(schema.quizLeaderboard),
         db.select().from(schema.crashReports),
       ]);
       return {
@@ -3185,10 +4852,11 @@ export const Actions = {
         due: !lastExportAt || daysSince >= 7,
         counts: {
           accounts: accounts.length,
-          favorites: favorites.length,
-          footprints: footprints.length,
-          manarQuestions: manarQuestions.length,
-          leaderboard: leaderboard.length,
+          favorites: favorites.filter((f) => isRegisteredAccountId(f.accountId)).length,
+          footprints: footprints.filter((f) => isRegisteredAccountId(f.accountId)).length,
+          manarQuestions: manarQuestions.filter((q) => isRegisteredAccountId(q.accountId)).length,
+          leaderboard: leaderboard.filter((r) => isRegisteredAccountId(r.accountId)).length,
+          quizLeaderboard: quizLeaderboard.filter((r) => isRegisteredAccountId(r.accountId)).length,
           crashReports: crashReports.length,
         },
       };
@@ -3196,14 +4864,14 @@ export const Actions = {
   }),
 
   exportServerBackup: defineAction({
-    description: "Admin-only: builds one full server backup JSON for «سيهدين» — accounts metadata (never password hashes or security answers), every scope's favorites, preferences/progress and the shared admin content (password hash stripped), footprints with reaction counts, Manar questions, the leaderboard, reports/blocks/notifications counts, and the public publishing identity (never the VAPID private key, the FCM service-account JSON, session tokens, push endpoints/keys, or FCM device tokens) — records the export time as the last server backup, and returns the JSON string for the owner to download and keep outside the server.",
+    description: "Admin-only: builds one server data archive JSON for «سيهدين» — a reference file for the owner to download and keep outside the server, with no in-app restore from it — accounts metadata (never password hashes or security answers), registered accounts' favorites and preferences/progress only (guest scopes and the legacy shared scope never leak into the archive) and the shared admin content (password hash stripped), footprints with reaction counts, Manar questions, both leaderboards («فليتنافس المتنافسون» under leaderboard and «مسابقات دينية» under quiz_leaderboard), reports/blocks/notifications counts, and the public publishing identity (never the VAPID private key, the FCM service-account JSON, session tokens, push endpoints/keys, or FCM device tokens). Mushaf bookmarks are device-only and outside the synced progress, so they are not in the archive, and photo bytes are not exported either (only hasPhoto flags). Records the export time as the last server archive export and returns the JSON string for the owner to download and keep outside the server.",
     request: z.object({ adminToken: z.string().min(1).max(200) }),
     response: z.object({ ok: z.boolean(), error: z.string(), backupJson: z.string(), exportedAt: z.string() }),
     async handler(ctx, args): Promise<{ ok: boolean; error: string; backupJson: string; exportedAt: string }> {
       await requireAdmin(ctx, args.adminToken);
       const db = ctx.db<typeof schema>();
       const exportedAt = new Date().toISOString();
-      const [accounts, favorites, userDataRows, footprints, reactions, manarQuestions, leaderboard, reports, blocks, notifications, pushSubs, fcmTokenRows, crashReports] = await Promise.all([
+      const [accounts, favorites, userDataRows, footprints, reactions, manarQuestions, leaderboard, quizLeaderboard, reports, blocks, notifications, pushSubs, fcmTokenRows, crashReports] = await Promise.all([
         db.select().from(schema.accounts),
         db.select().from(schema.favorites),
         db.select().from(schema.userData),
@@ -3211,6 +4879,7 @@ export const Actions = {
         db.select().from(schema.footprintReactions),
         db.select().from(schema.manarQuestions),
         db.select().from(schema.leaderboard),
+        db.select().from(schema.quizLeaderboard),
         db.select().from(schema.reports),
         db.select().from(schema.blocks),
         db.select().from(schema.appNotifications),
@@ -3218,8 +4887,23 @@ export const Actions = {
         db.select().from(schema.fcmTokens),
         db.select().from(schema.crashReports),
       ]);
+      // الأرشيف للمسجلين والمشترك العام بس: نطاقات الزوار السالبة
+      // والمهجور 0 برّه الأرشيف وعدّاداته نهائيًا (مفضلة/إعدادات/تقدم
+      // الزائر — وفيها إحداثيات «موقعي» — ما بتتسرّبش في ملف الأرشيف)،
+      // وعدّادات Push/FCM أجهزة بس من غير عناوين ولا توكنات
+      const regFavorites = favorites.filter((f) => isRegisteredAccountId(f.accountId));
+      const regUserDataRows = userDataRows.filter((r) => isRegisteredAccountId(r.accountId));
+      const regFootprints = footprints.filter((f) => isRegisteredAccountId(f.accountId));
+      const regManarQuestions = manarQuestions.filter((q) => isRegisteredAccountId(q.accountId));
+      const regLeaderboard = leaderboard.filter((r) => isRegisteredAccountId(r.accountId));
+      const regQuizLeaderboard = quizLeaderboard.filter((r) => isRegisteredAccountId(r.accountId));
+      const regReports = reports.filter((r) => isRegisteredAccountId(r.reporterAccountId));
+      const regBlocks = blocks.filter((b) => isRegisteredAccountId(b.blockerAccountId));
+      const regNotifications = notifications.filter((n) => isRegisteredAccountId(n.accountId));
       const reactionCounts = new Map<number, number>();
-      for (const r of reactions) reactionCounts.set(r.itemId, (reactionCounts.get(r.itemId) ?? 0) + 1);
+      for (const r of reactions) {
+        if (isRegisteredAccountId(r.accountId)) reactionCounts.set(r.itemId, (reactionCounts.get(r.itemId) ?? 0) + 1);
+      }
       const cfg = await publishConfigValues(db);
       const adminRow = userDataRows.find((r) => r.key === "admin" && r.accountId === schema.GUEST_ACCOUNT_ID);
       const adminStripped = stripAdminPasswordHash(adminRow?.value ?? "{}");
@@ -3229,17 +4913,18 @@ export const Actions = {
         format: "sayahdin-server-backup",
         version: 1,
         exportedAt,
-        note: "نسخة احتياطية كاملة لخادم سيهدين من مركز النشر — لا تحتوي أبدًا على بصمات كلمات المرور ولا رموز الجلسات ولا مفاتيح VAPID/FCM السرية ولا عناوين اشتراكات Push ولا توكنات أجهزة FCM.",
+        note: "ملف أرشيف مرجعي لبيانات خادم سيهدين من مركز النشر، للتنزيل والحفظ برّه الخادم، ومفيش استعادة منه داخل التطبيق حاليًا — لا يحتوي أبدًا على بصمات كلمات المرور ولا إجابات أسئلة الأمان ولا رموز الجلسات ولا مفاتيح VAPID/FCM السرية ولا عناوين اشتراكات Push ولا توكنات أجهزة FCM ولا بايتات الصور، ولا بيانات نطاقات الزوار، وعلامات المصحف على الجهاز بس ومش داخلة الأرشيف.",
         counts: {
           accounts: accounts.length,
-          favorites: favorites.length,
-          userDataRows: userDataRows.length,
-          footprints: footprints.length,
-          manarQuestions: manarQuestions.length,
-          leaderboard: leaderboard.length,
-          reports: reports.length,
-          blocks: blocks.length,
-          notifications: notifications.length,
+          favorites: regFavorites.length,
+          userDataRows: regUserDataRows.length,
+          footprints: regFootprints.length,
+          manarQuestions: regManarQuestions.length,
+          leaderboard: regLeaderboard.length,
+          quizLeaderboard: regQuizLeaderboard.length,
+          reports: regReports.length,
+          blocks: regBlocks.length,
+          notifications: regNotifications.length,
           pushSubscriptions: pushSubs.length,
           fcmTokens: fcmTokenRows.length,
           crashReports: crashReports.length,
@@ -3254,7 +4939,7 @@ export const Actions = {
           suspensionReason: a.suspensionReason,
           createdAt: a.createdAt.toISOString(),
         })),
-        favorites: favorites.map((f) => ({
+        favorites: regFavorites.map((f) => ({
           accountId: f.accountId,
           itemKey: f.itemKey,
           itemType: f.itemType,
@@ -3263,11 +4948,10 @@ export const Actions = {
           meta: f.meta,
           createdAt: f.createdAt.toISOString(),
         })),
-        userData: userDataRows
-          .filter((r) => !(r.key === "admin" && r.accountId === schema.GUEST_ACCOUNT_ID))
-          .map((r) => ({ key: r.key, accountId: r.accountId, value: r.value, updatedAt: r.updatedAt.toISOString() })),
+        userData: regUserDataRows
+          .map((r) => ({ key: r.key, accountId: r.accountId, value: r.key === "progress" ? sanitizeProgressJson(r.value) : r.key === "prefs" ? sanitizePrefsJson(r.value) : r.value, updatedAt: r.updatedAt.toISOString() })),
         adminContent,
-        footprints: footprints.map((f) => ({
+        footprints: regFootprints.map((f) => ({
           id: f.id,
           accountId: f.accountId,
           kind: f.kind,
@@ -3278,7 +4962,7 @@ export const Actions = {
           reactions: reactionCounts.get(f.id) ?? 0,
           createdAt: f.createdAt.toISOString(),
         })),
-        manarQuestions: manarQuestions.map((q) => ({
+        manarQuestions: regManarQuestions.map((q) => ({
           id: q.id,
           accountId: q.accountId,
           question: q.question,
@@ -3287,7 +4971,14 @@ export const Actions = {
           status: q.status,
           createdAt: q.createdAt.toISOString(),
         })),
-        leaderboard: leaderboard.map((l) => ({
+        leaderboard: regLeaderboard.map((l) => ({
+          accountId: l.accountId,
+          weekKey: l.weekKey,
+          points: l.points,
+          visible: l.visible === 1,
+          updatedAt: l.updatedAt.toISOString(),
+        })),
+        quiz_leaderboard: regQuizLeaderboard.map((l) => ({
           accountId: l.accountId,
           weekKey: l.weekKey,
           points: l.points,
@@ -3305,7 +4996,7 @@ export const Actions = {
         },
       };
       const backupJson = JSON.stringify(backup);
-      // تسجيل وقت التصدير كآخر نسخة احتياطية للخادم (سجل مشترك في نطاق الضيف)
+      // تسجيل وقت التصدير كآخر نسخة احتياطية للخادم (سجل مشترك عام في 0)
       await db
         .insert(schema.userData)
         .values({ key: "server_backup_meta", accountId: schema.GUEST_ACCOUNT_ID, value: JSON.stringify({ lastExportAt: exportedAt, size: backupJson.length }), updatedAt: new Date() })

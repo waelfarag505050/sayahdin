@@ -55,6 +55,7 @@ export interface Ctx {
     head(
       key: string,
     ): Promise<{ contentType: string; size: number } | null>;
+    delete(key: string): Promise<void>;
   };
   invalidateQueries: () => void;
 }
