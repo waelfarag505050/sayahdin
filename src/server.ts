@@ -17,12 +17,22 @@
 // متغيرات البيئة: ‎PORT‎ (المنفذ — Render بيحطه بنفسه)، ‎DATA_DIR‎ (مجلد البيانات
 // الدائمة، الافتراضي ‎./data‎ محليًا و‎/var/data‎ في Docker/Render)،
 // و‎VAPID_PRIVATE_KEY‎ (مفتاح إشعارات Web Push الخاص — سرّ خادمي اختياري
-// هنا أو في إعدادات النشر جوه التطبيق، والأولوية لهذا المتغير).
+// هنا أو في إعدادات النشر جوه التطبيق، والأولوية لهذا المتغير)،
+// و‎GEMINI_API_KEY‎ (مفتاح ذكاء جوجل لمساعد سيهدين على ‎POST /api/assistant‎ —
+// سرّ خادمي بيتحط في متغيرات بيئة الاستضافة بس، وغيابه بيخلي المسار يرد
+// ‎not_configured‎ من غير ما الخادم يقع)، و‎GEMINI_MODEL‎ (اسم النموذج
+// اختياريًا، الافتراضي ‎gemini-3.1-flash-lite‎).
 import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import { existsSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
 import { Actions } from "./actions";
+import {
+  handleAssistantFeedback,
+  handleAssistantRequest,
+  MAX_IMAGE_DECODED_BYTES,
+  type AssistantRateLimiter,
+} from "./assistant";
 import * as schema from "./schema";
 import type { Ctx } from "./sdk";
 
@@ -231,6 +241,71 @@ sqlite.exec(`CREATE TABLE IF NOT EXISTS rate_limits (
   updated_at integer NOT NULL
 )`);
 
+// جدولا مساعد «سيهدين» (هجرة 0022): بلاغات زر «الرد غلط» وحالة تشغيل/
+// قفل المصادر الخارجية المعتمدة الـ١٣ من الإدارة — ترقيع آمن لقواعد
+// قائمة زي اللي فوق، بيتعملوا هنا لو مش موجودين عشان مسار
+// /api/assistant/feedback وأفعال الإدارة يشتغلوا على قاعدة Cloady
+// الحالية من غير لمس أي بيانات موجودة. غياب صف مصدر = شغال.
+sqlite.exec(`CREATE TABLE IF NOT EXISTS assistant_feedback (
+  id integer PRIMARY KEY AUTOINCREMENT NOT NULL,
+  question text NOT NULL,
+  answer text NOT NULL,
+  sources text DEFAULT '[]' NOT NULL,
+  client_at text DEFAULT '' NOT NULL,
+  created_at integer NOT NULL
+)`);
+sqlite.exec(`CREATE TABLE IF NOT EXISTS assistant_source_settings (
+  source_id text PRIMARY KEY NOT NULL,
+  enabled integer DEFAULT 1 NOT NULL,
+  updated_at integer NOT NULL
+)`);
+
+// حدّ معدل مساعد Gemini: نفس نمط consumeRateQuota في actions.ts (نافذة ثابتة
+// في جملة SQL واحدة ذرّية على جدول rate_limits) بس متزامن على sqlite مباشرة،
+// لأن مسار /api/assistant برّه نظام الأفعال. المفاتيح عالمية
+// (assistant:global:minute/day) لأن عقد المساعد مفيهوش هوية مستخدم وحصة
+// Gemini المجانية واحدة للكل.
+const assistantRateLimiter: AssistantRateLimiter = {
+  consume(key, max, windowMs) {
+    const now = Date.now();
+    const row = sqlite
+      .query(
+        `INSERT INTO rate_limits (key, attempts, window_started_at, locked_until, lock_count, updated_at)
+         VALUES (?, 1, ?, NULL, 0, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           attempts = CASE WHEN ? - window_started_at >= ? THEN 1 ELSE attempts + 1 END,
+           window_started_at = CASE WHEN ? - window_started_at >= ? THEN ? ELSE window_started_at END,
+           locked_until = NULL,
+           lock_count = 0,
+           updated_at = ?
+         WHERE ? - window_started_at >= ? OR attempts < ?
+         RETURNING window_started_at`,
+      )
+      .get(key, now, now, now, windowMs, now, windowMs, now, now, now, windowMs, max) as
+      | { window_started_at: number }
+      | null;
+    if (row) return { allowed: true, retryAfterMs: 0, windowStartedAt: row.window_started_at };
+    const existing = sqlite
+      .query("SELECT window_started_at FROM rate_limits WHERE key = ?")
+      .get(key) as { window_started_at: number } | null;
+    const retryAfterMs = existing
+      ? Math.max(0, existing.window_started_at + windowMs - now)
+      : windowMs;
+    return { allowed: false, retryAfterMs, windowStartedAt: 0 };
+  },
+  release(key, windowStartedAt) {
+    if (!windowStartedAt) return;
+    sqlite
+      .query(
+        "UPDATE rate_limits SET attempts = attempts - 1, updated_at = ? WHERE key = ? AND window_started_at = ? AND attempts > 0",
+      )
+      .run(Date.now(), key, windowStartedAt);
+    sqlite
+      .query("DELETE FROM rate_limits WHERE key = ? AND window_started_at = ? AND attempts = 0")
+      .run(key, windowStartedAt);
+  },
+};
+
 // ---------- مخزن الملفات (blobs) على القرص ----------
 function blobPath(key: string): string {
   const safe = normalize(key).replace(/^(\.\.[/\\])+/, "");
@@ -423,6 +498,119 @@ const server = Bun.serve({
           "Service-Worker-Allowed": "/",
         },
       });
+    }
+
+    // مساعد سيهدين بذكاء جوجل: ‎POST /api/assistant‎ — العقد والحماية كلها في
+    // assistant.ts، وهنا بس قراءة الجسم بحدّ حجم وترويسات CORS (غلاف الـAPK
+    // بينادي من أصل مختلف زي /actions بالظبط، ومفيش كوكيز فالسماح بأي أصل
+    // آمن). سؤال المستخدم وصورته ما بيتلجّوش هنا ولا هناك، والصورة ما
+    // بتتحفظش: بتتمرر لـGemini في الطلب نفسه وبس.
+    if (
+      (path === "/api/assistant" || path === "/api/assistant/" ||
+        path === "/api/assistant/feedback" || path === "/api/assistant/feedback/") &&
+      req.method === "OPTIONS"
+    ) {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+    if (req.method === "POST" && (path === "/api/assistant" || path === "/api/assistant/")) {
+      const respond = (body: unknown, status = 200): Response => {
+        const res = Response.json(body, { status });
+        for (const [k, v] of Object.entries(CORS_HEADERS)) res.headers.set(k, v);
+        return res;
+      };
+      // سقف جسم الطلب بطبقتين صريحتين: من غير صورة أقصى عقد صالح (سؤال
+      // ٥٠٠ + تاريخ ٦×١٠٠٠ + مصادر ٨٠٠٠ حرف عربي) أقل من ٦٤ كيلوبايت
+      // بكتير. ومع صورة الحد بيتوسع للصورة بس: ١٫٥ ميجابايت مفكوكة
+      // ≈ ٢٬٠٩٧٬١٥٢ حرف Base64 + نفس الـ٦٤ كيلوبايت لباقي العقد.
+      const TEXT_BODY_MAX_BYTES = 64 * 1024;
+      const IMAGE_BODY_MAX_BYTES =
+        Math.ceil(MAX_IMAGE_DECODED_BYTES / 3) * 4 + TEXT_BODY_MAX_BYTES;
+      const raw = await req.text();
+      const rawBytes = new TextEncoder().encode(raw).length;
+      if (rawBytes > IMAGE_BODY_MAX_BYTES) {
+        return respond(
+          { ok: false, error: "الطلب كبير زيادة عن اللزوم", code: "payload_too_large" },
+          413,
+        );
+      }
+      let body: unknown;
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        return respond(
+          { ok: false, error: "طلب غير صالح، راجع صيغة السؤال وحاول مرة أخرى", code: "invalid_request" },
+          400,
+        );
+      }
+      const hasImage =
+        !!body && typeof body === "object" && !Array.isArray(body) &&
+        (body as Record<string, unknown>).image !== undefined;
+      if (rawBytes > TEXT_BODY_MAX_BYTES && !hasImage) {
+        return respond(
+          { ok: false, error: "الطلب كبير زيادة عن اللزوم", code: "payload_too_large" },
+          413,
+        );
+      }
+      const result = await handleAssistantRequest(body, {
+        rateLimiter: assistantRateLimiter,
+        // حالة قفل المصادر بتتقرأ طازجة كل طلب من جدول الإدارة
+        disabledSourceIds: () => {
+          const rows = sqlite
+            .query("SELECT source_id FROM assistant_source_settings WHERE enabled = 0")
+            .all() as { source_id: string }[];
+          return new Set(rows.map((r) => r.source_id));
+        },
+      });
+      return respond(result.body, result.status);
+    }
+
+    // زر «الرد غلط»: ‎POST /api/assistant/feedback‎ — العقد والحدود في
+    // assistant.ts، وهنا التخزين في assistant_feedback (سؤال ورد ومصادر
+    // ووقت بس، من غير IP ولا حساب) وسقف جسم صريح: أقصى عقد صالح (سؤال
+    // ١٠٠٠ + رد ٦٠٠٠ حرف عربي + ١٦ مصدرًا) أقل من ٣٢ كيلوبايت.
+    if (
+      req.method === "POST" &&
+      (path === "/api/assistant/feedback" || path === "/api/assistant/feedback/")
+    ) {
+      const respond = (body: unknown, status = 200): Response => {
+        const res = Response.json(body, { status });
+        for (const [k, v] of Object.entries(CORS_HEADERS)) res.headers.set(k, v);
+        return res;
+      };
+      const raw = await req.text();
+      if (new TextEncoder().encode(raw).length > 32 * 1024) {
+        return respond(
+          { ok: false, error: "الطلب كبير زيادة عن اللزوم", code: "payload_too_large" },
+          413,
+        );
+      }
+      let body: unknown;
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        return respond(
+          { ok: false, error: "طلب غير صالح، راجع صيغة السؤال وحاول مرة أخرى", code: "invalid_request" },
+          400,
+        );
+      }
+      const result = await handleAssistantFeedback(body, {
+        rateLimiter: assistantRateLimiter,
+        store: (record) => {
+          sqlite
+            .query(
+              `INSERT INTO assistant_feedback (question, answer, sources, client_at, created_at)
+               VALUES (?, ?, ?, ?, ?)`,
+            )
+            .run(
+              record.question,
+              record.answer,
+              JSON.stringify(record.sources),
+              record.at,
+              Date.now(),
+            );
+        },
+      });
+      return respond(result.body, result.status);
     }
 
     // أفعال التطبيق: ‎POST /actions‎ (وكمان ‎/actions/‎ بأي شرطة أخيرة)

@@ -402,3 +402,33 @@ export const rateLimits = sqliteTable("rate_limits", {
     .notNull()
     .$defaultFn(() => new Date()),
 });
+
+// بلاغات زر «الرد غلط» في مساعد «سيهدين»: المستخدم بيبلّغ إن رد المساعد
+// غلط، وبيتخزن السؤال والرد ومصادره ووقته بس عشان الإدارة تراجعه من
+// listAssistantFeedback وتمسحه بـdeleteAssistantFeedback — من غير IP
+// ولا حساب ولا أي بيانات حساسة زايدة. sources مصفوفة نصوص JSON (أسماء/
+// معرّفات مصادر الرد زي ما العميل بعتها بحدود خادمية)، وclient_at وقت
+// العميل ISO لو بعتُه (فاضي لو ما بعتش)، وcreated_at وقت الخادم.
+export const assistantFeedback = sqliteTable("assistant_feedback", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  question: text("question").notNull(),
+  answer: text("answer").notNull(),
+  sources: text("sources").notNull().default("[]"),
+  clientAt: text("client_at").notNull().default(""),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// تحكم الإدارة في مصادر المساعد الخارجية المعتمدة الـ١٣ (قائمتها في
+// assistant-sources.ts ومرآتها في actions.ts، ودار الإفتاء مش فيها
+// أصلًا): صف لكل مصدر اتغيّرت حالته بس — غياب الصف يعني شغال
+// (الافتراضي الكل شغال)، وenabled = 0 يعني مقفل: ما بيتبحثش ولا
+// بيظهر رابطًا مرجعيًا في ردود المساعد لحد ما الإدارة تشغّله تاني.
+export const assistantSourceSettings = sqliteTable("assistant_source_settings", {
+  sourceId: text("source_id").primaryKey(),
+  enabled: integer("enabled").notNull().default(1), // 1 شغال، 0 مقفل من الإدارة
+  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});

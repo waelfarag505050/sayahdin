@@ -2156,6 +2156,32 @@ const adminBroadcastResponse = z.object({
   broadcast: z.object({ text: z.string(), sentAt: z.number() }).nullable(),
 });
 
+// مرآة قائمة المصادر الخارجية المعتمدة لمساعد «سيهدين» (الأصل في
+// assistant-sources.ts بالخادم الخفيف — المعرّف والاسم ونوع الوصول بس،
+// واختبار بيقارن المعرّفات عشان النسختين ما ينحرفوش). دار الإفتاء
+// المصرية مش في القائمة بقرار المالك وما ترجعش.
+const ASSISTANT_APPROVED_SOURCES: { id: string; category: string; name: string; mode: string }[] = [
+  { id: "quran-foundation", category: "قرآن وتفسير", name: "Quran.com", mode: "api-token" },
+  { id: "dorar", category: "حديث وتخريج", name: "الدرر السنية", mode: "api-token" },
+  { id: "hadeethenc", category: "حديث وأذكار", name: "موسوعة الأحاديث النبوية", mode: "api-open" },
+  { id: "islamweb", category: "فتاوى وسيرة", name: "إسلام ويب", mode: "reference" },
+  { id: "azhar-fatwa", category: "فتاوى", name: "مركز الأزهر العالمي للفتوى الإلكترونية", mode: "reference" },
+  { id: "hisn", category: "أذكار وأدعية", name: "حصن المسلم — موقع الشيخ سعيد بن وهف القحطاني", mode: "reference" },
+  { id: "quranpedia", category: "قرآن وتفسير", name: "الموسوعة القرآنية Quranpedia", mode: "api-open" },
+  { id: "sunnah", category: "حديث", name: "Sunnah.com", mode: "api-token" },
+  { id: "islamqa", category: "فتاوى وسيرة", name: "الإسلام سؤال وجواب", mode: "reference" },
+  { id: "binbaz", category: "فتاوى", name: "موقع الشيخ ابن باز", mode: "reference" },
+  { id: "binothaimeen", category: "فتاوى", name: "موقع الشيخ ابن عثيمين", mode: "reference" },
+  { id: "shamela", category: "سيرة وتاريخ", name: "المكتبة الشاملة — كتب مختارة للسيرة والتاريخ", mode: "reference" },
+  { id: "iifa", category: "فتاوى النوازل", name: "مجمع الفقه الإسلامي الدولي", mode: "reference" },
+  { id: "turath-seera", category: "سيرة نبوية", name: "تراث — كتب سيرة مختارة", mode: "api-open" },
+  { id: "sakina-atlas", category: "سيرة نبوية", name: "أطلس سكينة للسيرة", mode: "reference" },
+  { id: "mp3quran", category: "تلاوة قرآن", name: "MP3Quran — تلاوات القرآن", mode: "api-open" },
+  { id: "quranenc", category: "ترجمات معاني القرآن", name: "موسوعة القرآن الكريم QuranEnc — ترجمات المعاني", mode: "api-open" },
+  { id: "turath-general", category: "كتب مختارة", name: "تراث — كتب مختارة في التفسير والحديث والفقه واللغة", mode: "api-open" },
+  { id: "aladhan", category: "مواقيت وهجري وقبلة", name: "AlAdhan — مواقيت وهجري وقبلة", mode: "api-open" },
+];
+
 export const Actions = {
   getAdminBroadcast: defineAction({
     description: "Returns only the current admin broadcast message (the chick message) from the shared admin content, so open clients can poll it every few seconds and show a new message within seconds instead of waiting for the next app launch.",
@@ -4676,6 +4702,135 @@ export const Actions = {
       await db.delete(schema.crashReports);
       ctx.invalidateQueries();
       return { ok: true };
+    },
+  }),
+
+  // ---------- مساعد «سيهدين»: بلاغات «الرد غلط» وتحكم الإدارة في المصادر ----------
+  // قائمة المصادر الخارجية المعتمدة الـ١٥ مرآةً لقائمة assistant-sources.ts
+  // في الخادم الخفيف (نسخة العميل من الملف ده ما عندهاش assistant-sources
+  // فالقائمة مكررة هنا عشان الأنواع تطابق، واختبار في الخادم الخفيف
+  // بيقارن المعرّفات بالقائمة الأصلية عشان ما تنحرفش). دار الإفتاء
+  // المصرية مش في القائمة بقرار المالك وما ترجعش من باب التحكم ده:
+  // setAssistantSourceEnabled بيرفض أي معرّف برّه القائمة.
+  listAssistantFeedback: defineAction({
+    description: "Admin-only: returns user «الرد غلط» (wrong answer) reports on the Sayahdin assistant, newest first (up to 100 per page with offset), each with the question, the assistant answer that was reported, its source labels, the client time when sent, and the server time, plus the total count — for the admin review folder. Reports are stored without IP or account. Requires a valid admin session.",
+    request: z.object({
+      adminToken: z.string().max(200).default(""),
+      offset: z.number().int().min(0).max(1000000).default(0),
+    }),
+    response: z.object({
+      items: z.array(z.object({
+        id: z.number(),
+        question: z.string(),
+        answer: z.string(),
+        sources: z.array(z.string()),
+        at: z.string(),
+        createdAt: z.string(),
+      })),
+      total: z.number(),
+    }),
+    async handler(ctx, args) {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      const all = await db.select().from(schema.assistantFeedback);
+      const rows = await db
+        .select()
+        .from(schema.assistantFeedback)
+        .orderBy(desc(schema.assistantFeedback.id))
+        .limit(100)
+        .offset(args.offset);
+      return {
+        items: rows.map((r: typeof schema.assistantFeedback.$inferSelect) => {
+          let sources: string[] = [];
+          try {
+            const parsed: unknown = JSON.parse(r.sources);
+            if (Array.isArray(parsed)) {
+              sources = parsed.filter((s): s is string => typeof s === "string");
+            }
+          } catch { /* مصادر تالفة في صف قديم: قائمة فاضية بدل ما نوقّع الرد */ }
+          return {
+            id: r.id,
+            question: r.question,
+            answer: r.answer,
+            sources,
+            at: r.clientAt || r.createdAt.toISOString(),
+            createdAt: r.createdAt.toISOString(),
+          };
+        }),
+        total: all.length,
+      };
+    },
+  }),
+  deleteAssistantFeedback: defineAction({
+    description: "Admin-only: deletes one «الرد غلط» assistant feedback report by id after the owner has reviewed it. Requires a valid admin session.",
+    request: z.object({
+      adminToken: z.string().max(200).default(""),
+      id: z.number().int().min(1),
+    }),
+    response: okResponse,
+    async handler(ctx, args): Promise<{ ok: true }> {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      await db.delete(schema.assistantFeedback).where(eq(schema.assistantFeedback.id, args.id));
+      ctx.invalidateQueries();
+      return { ok: true };
+    },
+  }),
+  listAssistantSources: defineAction({
+    description: "Admin-only: returns the 15 approved external sources of the Sayahdin assistant (id, Arabic name, mode: api-open/api-token/reference) with each source's current enabled state from the server (default: all enabled). A disabled source is neither searched nor shown as a reference in assistant answers. Dar al-Ifta is not in the list by the owner's decision. Requires a valid admin session.",
+    request: z.object({ adminToken: z.string().max(200).default("") }),
+    response: z.object({
+      sources: z.array(z.object({
+        id: z.string(),
+        name: z.string(),
+        category: z.string(),
+        mode: z.string(),
+        enabled: z.boolean(),
+      })),
+    }),
+    async handler(ctx, args) {
+      await requireAdmin(ctx, args.adminToken);
+      const db = ctx.db<typeof schema>();
+      const rows = await db.select().from(schema.assistantSourceSettings);
+      const disabled = new Set(
+        rows
+          .filter((r: typeof schema.assistantSourceSettings.$inferSelect) => r.enabled === 0)
+          .map((r: typeof schema.assistantSourceSettings.$inferSelect) => r.sourceId),
+      );
+      return {
+        sources: ASSISTANT_APPROVED_SOURCES.map((s) => ({
+          id: s.id,
+          name: s.name,
+          category: s.category,
+          mode: s.mode,
+          enabled: !disabled.has(s.id),
+        })),
+      };
+    },
+  }),
+  setAssistantSourceEnabled: defineAction({
+    description: "Admin-only: enables or disables one of the 15 approved external assistant sources by id, persisted on the server. A disabled source is neither searched nor shown as a reference in assistant answers until re-enabled. Unknown ids (including Dar al-Ifta, which is not an approved source) are rejected. Requires a valid admin session.",
+    request: z.object({
+      adminToken: z.string().max(200).default(""),
+      id: z.string().trim().min(1).max(100),
+      enabled: z.boolean(),
+    }),
+    response: z.object({ ok: z.literal(true), id: z.string(), enabled: z.boolean() }),
+    async handler(ctx, args): Promise<{ ok: true; id: string; enabled: boolean }> {
+      await requireAdmin(ctx, args.adminToken);
+      if (!ASSISTANT_APPROVED_SOURCES.some((s) => s.id === args.id)) {
+        throw new Error("المصدر ده مش من مصادر المساعد المعتمدة");
+      }
+      const db = ctx.db<typeof schema>();
+      await db
+        .insert(schema.assistantSourceSettings)
+        .values({ sourceId: args.id, enabled: args.enabled ? 1 : 0, updatedAt: new Date() })
+        .onConflictDoUpdate({
+          target: schema.assistantSourceSettings.sourceId,
+          set: { enabled: args.enabled ? 1 : 0, updatedAt: new Date() },
+        });
+      ctx.invalidateQueries();
+      return { ok: true, id: args.id, enabled: args.enabled };
     },
   }),
 

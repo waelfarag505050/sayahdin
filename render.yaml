@@ -15,6 +15,28 @@ services:
         value: production
       - key: DATA_DIR
         value: /var/data
+      # مفتاح ذكاء جوجل لرفيق (مساعد سيهدين) (POST /api/assistant، ومنه سؤال
+      # الصورة وPOST /api/assistant/feedback لبلاغات «الرد غلط»): سرّ
+      # خادمي بيتحط في متغيرات بيئة الاستضافة بس، عمره ما يتكتب في
+      # الكود أو المستودع. غيابه بيخلي المسار يرد not_configured
+      # والخادم شغّال عادي. الصورة وبلاغات الرد الغلط وتحكم الإدارة
+      # في المصادر الـ١٣ ما ليهمش متغيرات بيئة جديدة.
+      - key: GEMINI_API_KEY
+        sync: false
+      # اسم نموذج Gemini اختياريًا (الافتراضي gemini-3.1-flash-lite).
+      - key: GEMINI_MODEL
+        sync: false
+      # مصادر رفيق الخارجية المعتمدة — اختيارية، أسماء بس من غير قيم.
+      # من غيرهم المصادر دي روابط مرجعية، والبحث الآلي في Quranpedia
+      # وHadeethEnc بس (API مفتوح).
+      - key: SUNNAH_API_KEY
+        sync: false
+      - key: DORAR_API_TOKEN
+        sync: false
+      - key: QURAN_FOUNDATION_CLIENT_ID
+        sync: false
+      - key: QURAN_FOUNDATION_CLIENT_SECRET
+        sync: false
     # للتشغيل الدائم ببيانات محفوظة (حسابات ومفضلة وبصمات ما تضيعش مع إعادة
     # التشغيل أو النشر): غيّر plan فوق إلى starter وشيل علامات التعليق من
     # القرص ده — الخدمات المجانية ما بتقبلش أقراصًا دائمة:
